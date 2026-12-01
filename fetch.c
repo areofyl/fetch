@@ -2881,21 +2881,26 @@ static void gpu_nvidia(void) {
     return;
   char line[256];
   while (fgets(line, sizeof(line), fp)) {
+    // The CSV is not quoted, so a comma in the name would shift the fields.
+    // Bus id never has one and the last two fields are numbers, so split
+    // off the first field from the left and the two numbers from the right;
+    // whatever is left in between is the name.
     char *comma = strchr(line, ',');
     if (!comma)
       continue;
     *comma++ = '\0';
-    char *name = strip_ws(comma);
-    comma = strchr(name, ',');
-    if (!comma)
-      continue;
-    *comma++ = '\0';
-    unsigned long long total = strtoull(comma, NULL, 10);
-    comma = strchr(comma, ',');
+    char *name = comma;
+    comma = strrchr(name, ',');
     if (!comma)
       continue;
     *comma++ = '\0';
     unsigned long long used = strtoull(comma, NULL, 10);
+    comma = strrchr(name, ',');
+    if (!comma)
+      continue;
+    *comma++ = '\0';
+    unsigned long long total = strtoull(comma, NULL, 10);
+    name = strip_ws(name);
     const char *bus = strip_ws(line);
     if (!name[0] || !total)
       continue; // malformed line
@@ -2907,8 +2912,8 @@ static void gpu_nvidia(void) {
       if (gpu_add(name, "Discrete", bus) < 0)
         continue;
       g = &gpus[gpu_count - 1];
-    } else {
-      // nvidia-smi's name carries the vendor prefix lspci leaves out.
+    } else if (strcmp(g->name, "NVIDIA GPU") == 0) {
+      // DRM found the board but lspci could not name it; take nvidia-smi's.
       snprintf(g->name, sizeof(g->name), "%s", name);
     }
     g->vram = total;
