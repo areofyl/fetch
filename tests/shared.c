@@ -40,7 +40,7 @@ static void test_info_bounds(void) {
   box_wrap_lines();
   CHECK(fetch_line_count == MAX_FETCH_LINES);
   CHECK(field_line[F_UPTIME] == 3);
-  CHECK(field_line[F_MEMORY] == -1);
+  CHECK(field_line[F_MEMORY] == 4); // first Memory row, shifted by the box
   CHECK(box_width > 0 && box_width <= (MAX_LINE_LEN - 16) / 3);
   CHECK(strstr(fetch_lines[2], "\xe2\x95\xad") == fetch_lines[2]);
   CHECK(strstr(fetch_lines[MAX_FETCH_LINES - 1], "\xe2\x95\xb0") ==
