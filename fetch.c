@@ -1345,6 +1345,11 @@ static void add_line(const char *line) {
 
 static int box_width = 0; // >0 once box_wrap_lines() has run
 
+// Fields can emit several lines (e.g. one per battery). These let the
+// refresh tick update each of them in place.
+static int field_line_count[F_COUNT]; // lines a field emitted on the initial pass
+static int refresh_offset = 0;        // which of the field's lines the refresh is on
+
 static void add_info(const char *label, const char *fmt, ...) {
   char val[MAX_LINE_LEN];
   va_list ap;
@@ -1361,7 +1366,9 @@ static void add_info(const char *label, const char *fmt, ...) {
   // append a new line (so gathers that emit multiple rows, like multi-GPU,
   // don't overwrite themselves).
   if (is_refresh_pass && current_field >= 0 && field_line[current_field] >= 0) {
-    int idx = field_line[current_field];
+    if (refresh_offset >= field_line_count[current_field])
+      return; // more lines than before (device appeared), ignore until restart
+    int idx = field_line[current_field] + refresh_offset++;
     if (box_width > 0) {
       int w = visible_width(line);
       int pad = box_width - w;
@@ -1378,8 +1385,11 @@ static void add_info(const char *label, const char *fmt, ...) {
   }
   if (fetch_line_count >= MAX_FETCH_LINES)
     return;
-  if (current_field >= 0)
-    field_line[current_field] = fetch_line_count;
+  if (current_field >= 0) {
+    if (field_line[current_field] < 0)
+      field_line[current_field] = fetch_line_count;
+    field_line_count[current_field]++;
+  }
   add_line(line);
 }
 
@@ -2963,78 +2973,14 @@ static void gather_disk(void) {
     gather_disk_one(extra_disks[i]);
 }
 
-static void gather_battery(void) {
-#if defined(__APPLE__) && !defined(LEGACY_IOKIT)
-  CFTypeRef info = IOPSCopyPowerSourcesInfo();
-  if (!info) return;
-  CFArrayRef sources = IOPSCopyPowerSourcesList(info);
-  if (!sources || CFArrayGetCount(sources) == 0) {
-    if (sources) CFRelease(sources);
-    CFRelease(info);
-    return;
-  }
-  CFDictionaryRef src = IOPSGetPowerSourceDescription(info, CFArrayGetValueAtIndex(sources, 0));
-  if (!src) { CFRelease(sources); CFRelease(info); return; }
+#if !(defined(__APPLE__) && !defined(LEGACY_IOKIT))
+struct bat_entry {
+  char name[64];
+  int peripheral;
+};
 
-  int capacity = -1;
-  CFNumberRef capRef = CFDictionaryGetValue(src, CFSTR(kIOPSCurrentCapacityKey));
-  if (capRef) CFNumberGetValue(capRef, kCFNumberIntType, &capacity);
-
-  int isCharging = 0;
-  CFBooleanRef chgRef = CFDictionaryGetValue(src, CFSTR(kIOPSIsChargingKey));
-  if (chgRef) isCharging = CFBooleanGetValue(chgRef);
-
-  int timeToEmpty = -1;
-  CFNumberRef tteRef = CFDictionaryGetValue(src, CFSTR(kIOPSTimeToEmptyKey));
-  if (tteRef) CFNumberGetValue(tteRef, kCFNumberIntType, &timeToEmpty);
-
-  CFRelease(sources);
-  CFRelease(info);
-
-  if (capacity < 0) return;
-
-  const char *status = isCharging ? "Charging" : (timeToEmpty >= 0 ? "Discharging" : "");
-  char time_str[64] = "";
-  if (timeToEmpty > 0 && !isCharging) {
-    int h = timeToEmpty / 60, m = timeToEmpty % 60;
-    if (h > 0)
-      snprintf(time_str, sizeof(time_str), "%d hour%s, %d min%s remaining",
-               h, h==1?"":"s", m, m==1?"":"s");
-    else
-      snprintf(time_str, sizeof(time_str), "%d min%s remaining", m, m==1?"":"s");
-  }
-
-  const char *color = capacity >= 50 ? "32" : capacity >= 20 ? "93" : "31";
-  if (time_str[0] && status[0])
-    add_info("Battery", "\033[%sm%d%%\033[0m (%s) [%s]", color, capacity, time_str, status);
-  else if (status[0])
-    add_info("Battery", "\033[%sm%d%%\033[0m [%s]", color, capacity, status);
-  else
-    add_info("Battery", "\033[%sm%d%%\033[0m", color, capacity);
-#else
-  // Find first battery in /sys/class/power_supply
-  char bat_name[64] = "";
-  DIR *psd = opendir("/sys/class/power_supply");
-  if (!psd)
-    return;
-  struct dirent *psent;
-  while ((psent = readdir(psd))) {
-    if (psent->d_name[0] == '.')
-      continue;
-    char path[256];
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity",
-             psent->d_name);
-    FILE *test = fopen(path, "r");
-    if (test) {
-      fclose(test);
-      strncpy(bat_name, psent->d_name, sizeof(bat_name) - 1);
-      break;
-    }
-  }
-  closedir(psd);
-  if (!bat_name[0])
-    return;
-
+// Prints one line for a single /sys/class/power_supply/<bat_name> entry.
+static void gather_one_battery(const char *bat_name) {
   char path[256];
   FILE *fp;
   int capacity = -1;
@@ -3158,7 +3104,7 @@ static void gather_battery(void) {
   if (model[0])
     snprintf(label, sizeof(label), "Battery (%s)", model);
   else
-    snprintf(label, sizeof(label), "Battery");
+    snprintf(label, sizeof(label), "Battery (%s)", bat_name);
 
   if (capacity >= 0) {
     const char *color = capacity >= 50 ? "32" : capacity >= 20 ? "93" : "31";
@@ -3170,6 +3116,112 @@ static void gather_battery(void) {
     else
       add_info(label, "\033[%sm%d%%\033[0m", color, capacity);
   }
+}
+#endif
+
+static void gather_battery(void) {
+#if defined(__APPLE__) && !defined(LEGACY_IOKIT)
+  CFTypeRef info = IOPSCopyPowerSourcesInfo();
+  if (!info) return;
+  CFArrayRef sources = IOPSCopyPowerSourcesList(info);
+  if (!sources || CFArrayGetCount(sources) == 0) {
+    if (sources) CFRelease(sources);
+    CFRelease(info);
+    return;
+  }
+  CFDictionaryRef src = IOPSGetPowerSourceDescription(info, CFArrayGetValueAtIndex(sources, 0));
+  if (!src) { CFRelease(sources); CFRelease(info); return; }
+
+  int capacity = -1;
+  CFNumberRef capRef = CFDictionaryGetValue(src, CFSTR(kIOPSCurrentCapacityKey));
+  if (capRef) CFNumberGetValue(capRef, kCFNumberIntType, &capacity);
+
+  int isCharging = 0;
+  CFBooleanRef chgRef = CFDictionaryGetValue(src, CFSTR(kIOPSIsChargingKey));
+  if (chgRef) isCharging = CFBooleanGetValue(chgRef);
+
+  int timeToEmpty = -1;
+  CFNumberRef tteRef = CFDictionaryGetValue(src, CFSTR(kIOPSTimeToEmptyKey));
+  if (tteRef) CFNumberGetValue(tteRef, kCFNumberIntType, &timeToEmpty);
+
+  CFRelease(sources);
+  CFRelease(info);
+
+  if (capacity < 0) return;
+
+  const char *status = isCharging ? "Charging" : (timeToEmpty >= 0 ? "Discharging" : "");
+  char time_str[64] = "";
+  if (timeToEmpty > 0 && !isCharging) {
+    int h = timeToEmpty / 60, m = timeToEmpty % 60;
+    if (h > 0)
+      snprintf(time_str, sizeof(time_str), "%d hour%s, %d min%s remaining",
+               h, h==1?"":"s", m, m==1?"":"s");
+    else
+      snprintf(time_str, sizeof(time_str), "%d min%s remaining", m, m==1?"":"s");
+  }
+
+  const char *color = capacity >= 50 ? "32" : capacity >= 20 ? "93" : "31";
+  if (time_str[0] && status[0])
+    add_info("Battery", "\033[%sm%d%%\033[0m (%s) [%s]", color, capacity, time_str, status);
+  else if (status[0])
+    add_info("Battery", "\033[%sm%d%%\033[0m [%s]", color, capacity, status);
+  else
+    add_info("Battery", "\033[%sm%d%%\033[0m", color, capacity);
+#else
+  // Collect every battery. Internal ones first, then peripherals
+  // (mice, keyboards, controllers, ...), each group sorted by name.
+  struct bat_entry bats[16];
+  int n = 0;
+
+  DIR *psd = opendir("/sys/class/power_supply");
+  if (!psd)
+    return;
+  struct dirent *psent;
+  while ((psent = readdir(psd)) && n < 16) {
+    if (psent->d_name[0] == '.')
+      continue;
+
+    char path[256], buf[32];
+    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/type",
+             psent->d_name);
+    if (!try_read_first_line(path, buf, sizeof(buf)) ||
+        strcasecmp(buf, "Battery") != 0)
+      continue; // skips AC adapters, USB-C ports, UPS, ...
+
+    // Needs at least a capacity reading to be worth showing
+    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity",
+             psent->d_name);
+    if (access(path, R_OK) != 0)
+      continue;
+
+    // scope = "Device" marks a peripheral; "System" or missing means internal
+    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/scope",
+             psent->d_name);
+    int peripheral = try_read_first_line(path, buf, sizeof(buf)) &&
+                     strcasecmp(buf, "Device") == 0;
+
+    strncpy(bats[n].name, psent->d_name, sizeof(bats[n].name) - 1);
+    bats[n].name[sizeof(bats[n].name) - 1] = '\0';
+    bats[n].peripheral = peripheral;
+    n++;
+  }
+  closedir(psd);
+
+  // Insertion sort: internal before peripheral, then by name
+  for (int i = 1; i < n; i++) {
+    struct bat_entry key = bats[i];
+    int j = i - 1;
+    while (j >= 0 && (bats[j].peripheral > key.peripheral ||
+                      (bats[j].peripheral == key.peripheral &&
+                       strcmp(bats[j].name, key.name) > 0))) {
+      bats[j + 1] = bats[j];
+      j--;
+    }
+    bats[j + 1] = key;
+  }
+
+  for (int i = 0; i < n; i++)
+    gather_one_battery(bats[i].name);
 #endif
 }
 
@@ -4731,18 +4783,22 @@ int main(int argc, char **argv) {
       is_refresh_pass = 1;
       if (field_line[F_UPTIME] >= 0) {
         current_field = F_UPTIME;
+        refresh_offset = 0;
         gather_uptime();
       }
       if (field_line[F_MEMORY] >= 0) {
         current_field = F_MEMORY;
+        refresh_offset = 0;
         gather_memory();
       }
       if (field_line[F_SWAP] >= 0) {
         current_field = F_SWAP;
+        refresh_offset = 0;
         gather_swap();
       }
       if (field_line[F_BATTERY] >= 0) {
         current_field = F_BATTERY;
+        refresh_offset = 0;
         gather_battery();
       }
       current_field = -1;
