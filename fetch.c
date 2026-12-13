@@ -2660,7 +2660,93 @@ static int amd_name_is_igpu(const char *name) {
   for (int i = 0; codenames[i]; i++)
     if (str_ci_contains(name, codenames[i]))
       return 1;
+
+  if (str_ci_contains(name, "RX ") || str_ci_contains(name, "Pro ") ||
+      str_ci_contains(name, "Instinct"))
+    return 0;
+  if (str_ci_contains(name, "Graphics"))
+    return 1;
+  const char *r = strstr(name, "Radeon ");
+  if (r) {
+    r += 7;
+    int digits = 0;
+    while (r[digits] >= '0' && r[digits] <= '9')
+      digits++;
+    char suffix = r[digits];
+    char after = suffix ? r[digits + 1] : '\0';
+    if (digits >= 3 && (suffix == 'M' || suffix == 'S') &&
+        (after == '\0' || after == ' ' || after == '/'))
+      return 1;
+  }
   return 0;
+}
+
+// Minimal copy of struct drm_amdgpu_info from amdgpu_drm.h, enough to ask
+// the kernel for AMDGPU_INFO_DEV_INFO without depending on libdrm.
+struct amdgpu_info_min {
+  uint64_t return_pointer;
+  uint32_t return_size;
+  uint32_t query;
+  uint32_t request_union[4]; // unused for DEV_INFO
+};
+#define AMDGPU_MIN_INFO _IOW('d', 0x40 + 0x05, struct amdgpu_info_min)
+#define AMDGPU_MIN_INFO_DEV_INFO 0x16
+#define AMDGPU_MIN_IDS_FLAGS_OFFSET 136 // offsetof(drm_amdgpu_info_device, ids_flags)
+#define AMDGPU_MIN_IDS_FLAGS_FUSION 0x1 // set on APUs
+
+// AMDGPU_INFO is DRM_AUTH, which a second opener of the card node fails
+// unless it's master. The render node is always allowed, so find that.
+static int find_render_node(const char *card, char *out, size_t outsz) {
+  char path[320];
+  snprintf(path, sizeof(path), "/sys/class/drm/%s/device/drm", card);
+  DIR *d = opendir(path);
+  if (!d)
+    return 0;
+  struct dirent *e;
+  int found = 0;
+  while ((e = readdir(d))) {
+    if (strncmp(e->d_name, "renderD", 7) == 0) {
+      snprintf(out, outsz, "/dev/dri/%s", e->d_name);
+      found = 1;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
+// Returns 1 if the GPU is an APU (integrated), 0 if discrete, -1 if the
+// driver couldn't be asked. want_device_id (from PCI_ID, 0 = skip) is
+// checked against what the kernel reports, so a layout mismatch falls back
+// to the name heuristic instead of returning garbage.
+static int amdgpu_is_apu(const char *card, unsigned want_device_id) {
+  char node[300];
+  if (!find_render_node(card, node, sizeof(node)))
+    return -1;
+  int fd = open(node, O_RDWR | O_CLOEXEC);
+  if (fd < 0)
+    return -1;
+
+  unsigned char info[512];
+  memset(info, 0, sizeof(info));
+  struct amdgpu_info_min req;
+  memset(&req, 0, sizeof(req));
+  req.return_pointer = (uint64_t)(uintptr_t)info;
+  req.return_size = sizeof(info);
+  req.query = AMDGPU_MIN_INFO_DEV_INFO;
+  int ret = ioctl(fd, AMDGPU_MIN_INFO, &req);
+  close(fd);
+  if (ret != 0)
+    return -1;
+
+  uint32_t device_id;
+  memcpy(&device_id, info, sizeof(device_id));
+  if (want_device_id && device_id != want_device_id)
+    return -1;
+
+  uint64_t flags;
+  memcpy(&flags, info + AMDGPU_MIN_IDS_FLAGS_OFFSET, sizeof(flags));
+  return (flags & AMDGPU_MIN_IDS_FLAGS_FUSION) ? 1 : 0;
 }
 #endif
 
@@ -2712,7 +2798,7 @@ static void gather_gpu(void) {
     FILE *fp = fopen(path, "r");
     if (!fp)
       continue;
-    char driver[32] = "", pci_id[16] = "", compat[64] = "";
+    char driver[32] = "", pci_id[16] = "", compat[64] = "", slot[16] = "";
     char buf[256];
     while (fgets(buf, sizeof(buf), fp)) {
       if (strncmp(buf, "DRIVER=", 7) == 0) {
@@ -2727,6 +2813,12 @@ static void gather_gpu(void) {
         while (l > 0 && (v[l - 1] == '\n' || v[l - 1] == '\r'))
           v[--l] = '\0';
         strncpy(pci_id, v, sizeof(pci_id) - 1);
+      } else if (strncmp(buf, "PCI_SLOT_NAME=", 14) == 0) {
+        char *v = buf + 14;
+        int l = strlen(v);
+        while (l > 0 && (v[l - 1] == '\n' || v[l - 1] == '\r'))
+          v[--l] = '\0';
+        strncpy(slot, v, sizeof(slot) - 1);
       } else if (strncmp(buf, "OF_COMPATIBLE_0=", 16) == 0) {
         char *v = buf + 16;
         int l = strlen(v);
@@ -2780,12 +2872,26 @@ static void gather_gpu(void) {
     }
 
     if (!type[0]) {
-      if (!strcmp(driver, "i915") || !strcmp(driver, "xe"))
-        type = "Integrated";
-      else if (!strcmp(driver, "nvidia") || !strcmp(driver, "nouveau"))
+      if (!strcmp(driver, "i915") || !strcmp(driver, "xe")) {
+        // Intel's integrated GPU always sits at 0000:00:02.0; Arc cards
+        // (same drivers) don't. No slot info means keep the old answer.
+        type = (!slot[0] || strcmp(slot, "0000:00:02.0") == 0) ? "Integrated"
+                                                               : "Discrete";
+      } else if (!strcmp(driver, "nvidia") || !strcmp(driver, "nouveau")) {
         type = "Discrete";
-      else if (!strcmp(driver, "amdgpu"))
-        type = amd_name_is_igpu(name) ? "Integrated" : "Discrete";
+      } else if (!strcmp(driver, "amdgpu")) {
+        // Ask the driver first (PCI_ID is "VVVV:DDDD"; DDDD is the device
+        // id the kernel should echo back). The name heuristic is only the
+        // fallback for when the render node isn't accessible.
+        unsigned want = 0;
+        const char *colon = strchr(pci_id, ':');
+        if (colon)
+          want = (unsigned)strtoul(colon + 1, NULL, 16);
+        int apu = amdgpu_is_apu(ent->d_name, want);
+        if (apu < 0)
+          apu = amd_name_is_igpu(name);
+        type = apu ? "Integrated" : "Discrete";
+      }
     }
 
     if (!name[0])
