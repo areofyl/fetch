@@ -168,6 +168,36 @@ static void test_solid_edges(void) {
   CHECK(ring_point_count(1) > ring_point_count(0));
 }
 
+#ifndef __APPLE__
+static void test_pci_ids_lookup(void) {
+  FILE *fp = tmpfile();
+  fputs("# comment\n"
+        "10de  NVIDIA Corporation\n"
+        "\t1234  Other\n"
+        "\t\t28e0 0001  Subsystem\n"
+        "\t28e0  AD107M [GeForce RTX 4060 Max-Q / Mobile]\n"
+        "8086  Intel Corporation\n"
+        "\ta78b  Raptor Lake-S UHD Graphics\n"
+        "C 03  Display controller\n",
+        fp);
+  char line[512];
+
+  rewind(fp);
+  CHECK(pci_ids_lookup(fp, 0x10de, 0x28e0, line, sizeof(line)));
+  CHECK(strcmp(line, "00:00.0 VGA compatible controller: NVIDIA Corporation "
+                     "AD107M [GeForce RTX 4060 Max-Q / Mobile]") == 0);
+  rewind(fp);
+  CHECK(pci_ids_lookup(fp, 0x8086, 0xa78b, line, sizeof(line)));
+  rewind(fp);
+  CHECK(!pci_ids_lookup(fp, 0x10de, 0xa78b, line, sizeof(line)));
+  rewind(fp);
+  CHECK(!pci_ids_lookup(fp, 0x1002, 0x28e0, line, sizeof(line)));
+  fclose(fp);
+
+  CHECK(!gpu_lookup_pci_ids("bogus", line, sizeof(line)));
+}
+#endif
+
 int main(void) {
   test_info_bounds();
   test_box_without_title();
@@ -176,6 +206,9 @@ int main(void) {
   test_hostname_termination();
   test_terminal_text();
   test_solid_edges();
+#ifndef __APPLE__
+  test_pci_ids_lookup();
+#endif
   printf("Shared unit tests: %s\n", failures ? "FAILED" : "passed");
   return failures ? 1 : 0;
 }

@@ -2557,17 +2557,68 @@ static void gather_cpu(void) {
 // AD106M [GeForce RTX 4070 Max-Q / Mobile] (rev a1)"
 // We prefer the bracket content; otherwise the chunk after "Corporation ".
 #ifndef __APPLE__
+// Read pci.ids instead of running lspci: lspci reads config space, which
+// wakes a runtime-suspended dGPU and can stall startup for ~2s.
+static int pci_ids_lookup(FILE *fp, unsigned ven, unsigned dev, char *line,
+                          int linelen) {
+  char buf[512], vname[256] = "";
+  int in_vendor = 0;
+  while (fgets(buf, sizeof(buf), fp)) {
+    if (buf[0] == '#' || buf[0] == '\n')
+      continue;
+    buf[strcspn(buf, "\r\n")] = '\0';
+    unsigned id;
+    if (buf[0] != '\t') {
+      if (in_vendor || (buf[0] == 'C' && buf[1] == ' '))
+        return 0;
+      if (sscanf(buf, "%x", &id) == 1 && id == ven && strlen(buf) > 6) {
+        in_vendor = 1;
+        snprintf(vname, sizeof(vname), "%s", buf + 6);
+      }
+    } else if (in_vendor && buf[1] != '\t' && strlen(buf) > 7 &&
+               sscanf(buf + 1, "%x", &id) == 1 && id == dev) {
+      snprintf(line, linelen, "00:00.0 VGA compatible controller: %s %s",
+               vname, buf + 7);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int gpu_lookup_pci_ids(const char *pci_id, char *line, int linelen) {
+  static const char *paths[] = {"/usr/share/hwdata/pci.ids",
+                                "/usr/share/misc/pci.ids",
+                                "/usr/share/pci.ids"};
+  unsigned ven, dev;
+  if (sscanf(pci_id, "%x:%x", &ven, &dev) != 2)
+    return 0;
+  for (int i = 0; i < 3; i++) {
+    FILE *fp = fopen(paths[i], "r");
+    if (!fp)
+      continue;
+    int ok = pci_ids_lookup(fp, ven, dev, line, linelen);
+    fclose(fp);
+    return ok;
+  }
+  return 0;
+}
+
 static int gpu_lookup_lspci(const char *pci_id, char *out, int outlen) {
   if (!pci_id || !pci_id[0])
     return 0;
-  char cmd[128];
-  snprintf(cmd, sizeof(cmd), "lspci -d %s 2>/dev/null", pci_id);
-  FILE *fp = popen(cmd, "r");
-  if (!fp)
-    return 0;
-  char line[256];
+  char line[512];
   int ok = 0;
-  if (fgets(line, sizeof(line), fp)) {
+  FILE *fp = NULL;
+  int have = gpu_lookup_pci_ids(pci_id, line, sizeof(line));
+  if (!have) {
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "lspci -d %s 2>/dev/null", pci_id);
+    fp = popen(cmd, "r");
+    if (!fp)
+      return 0;
+    have = fgets(line, sizeof(line), fp) != NULL;
+  }
+  if (have) {
     int l = strlen(line);
     while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
       line[--l] = '\0';
@@ -2630,7 +2681,8 @@ static int gpu_lookup_lspci(const char *pci_id, char *out, int outlen) {
       ok = 1;
     }
   }
-  pclose(fp);
+  if (fp)
+    pclose(fp);
   return ok;
 }
 
