@@ -1344,11 +1344,9 @@ static void add_line(const char *line) {
 // If the current field already has a line index, update it in place.
 
 static int box_width = 0; // >0 once box_wrap_lines() has run
-
-// Fields can emit several lines (e.g. one per battery). These let the
-// refresh tick update each of them in place.
-static int field_line_count[F_COUNT]; // lines a field emitted on the initial pass
-static int refresh_offset = 0;        // which of the field's lines the refresh is on
+// Added to the field's line on a refresh tick. Always 0 except while
+// gather_battery() refreshes one line per battery.
+static int refresh_offset = 0;
 
 static void add_info(const char *label, const char *fmt, ...) {
   char val[MAX_LINE_LEN];
@@ -1366,9 +1364,7 @@ static void add_info(const char *label, const char *fmt, ...) {
   // append a new line (so gathers that emit multiple rows, like multi-GPU,
   // don't overwrite themselves).
   if (is_refresh_pass && current_field >= 0 && field_line[current_field] >= 0) {
-    if (refresh_offset >= field_line_count[current_field])
-      return; // more lines than before (device appeared), ignore until restart
-    int idx = field_line[current_field] + refresh_offset++;
+    int idx = field_line[current_field] + refresh_offset;
     if (box_width > 0) {
       int w = visible_width(line);
       int pad = box_width - w;
@@ -1385,11 +1381,8 @@ static void add_info(const char *label, const char *fmt, ...) {
   }
   if (fetch_line_count >= MAX_FETCH_LINES)
     return;
-  if (current_field >= 0) {
-    if (field_line[current_field] < 0)
-      field_line[current_field] = fetch_line_count;
-    field_line_count[current_field]++;
-  }
+  if (current_field >= 0)
+    field_line[current_field] = fetch_line_count;
   add_line(line);
 }
 
@@ -2979,6 +2972,10 @@ struct bat_entry {
   int peripheral;
 };
 
+// Lines the battery field occupies, recorded on the initial pass so the
+// refresh tick can update each battery's line in place.
+static int battery_line_count = 0;
+
 // Prints one line for a single /sys/class/power_supply/<bat_name> entry.
 static void gather_one_battery(const char *bat_name) {
   char path[256];
@@ -3220,8 +3217,27 @@ static void gather_battery(void) {
     bats[j + 1] = key;
   }
 
+  if (is_refresh_pass) {
+    // Update the lines from the initial pass in place, one per battery.
+    // A battery that appeared since then is ignored until restart.
+    for (int i = 0; i < n && i < battery_line_count; i++) {
+      refresh_offset = i;
+      gather_one_battery(bats[i].name);
+    }
+    refresh_offset = 0;
+    return;
+  }
+
+  int first_line = fetch_line_count;
   for (int i = 0; i < n; i++)
     gather_one_battery(bats[i].name);
+
+  // add_info() points the field at the last line it emitted; point it at
+  // the first instead so the refresh can walk forward from there.
+  if (current_field == F_BATTERY && fetch_line_count > first_line) {
+    field_line[F_BATTERY] = first_line;
+    battery_line_count = fetch_line_count - first_line;
+  }
 #endif
 }
 
@@ -4783,22 +4799,18 @@ int main(int argc, char **argv) {
       is_refresh_pass = 1;
       if (field_line[F_UPTIME] >= 0) {
         current_field = F_UPTIME;
-        refresh_offset = 0;
         gather_uptime();
       }
       if (field_line[F_MEMORY] >= 0) {
         current_field = F_MEMORY;
-        refresh_offset = 0;
         gather_memory();
       }
       if (field_line[F_SWAP] >= 0) {
         current_field = F_SWAP;
-        refresh_offset = 0;
         gather_swap();
       }
       if (field_line[F_BATTERY] >= 0) {
         current_field = F_BATTERY;
-        refresh_offset = 0;
         gather_battery();
       }
       current_field = -1;
