@@ -244,7 +244,7 @@ colors
 # ---
 
 # custom static fields
-# custom_Pronouns=he/him
+# custom_Status=ready
 # custom_Website=example.com
 
 # extra disks (add more mount points)
