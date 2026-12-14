@@ -4433,7 +4433,7 @@ int main(int argc, char **argv) {
           "    colors\n\n"
           "  Separators and custom fields:\n"
           "    ---                      Blank line separator\n"
-          "    custom_Label=value       Static field (e.g. custom_Status=ready)\n\n"
+          "    custom_Label=value       Static field (e.g. custom_Pronouns=he/him)\n\n"
           "  Extra disks:\n"
           "    disk=/home               Show additional mount point\n"
           "    disk=/data               (repeat for multiple mounts)\n\n"

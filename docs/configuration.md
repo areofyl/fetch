@@ -52,12 +52,12 @@ memory
 Add static text fields with `custom_Label=value`:
 
 ```
-custom_Status=ready
+custom_Pronouns=he/him
 custom_Website=example.com
 custom_Editor=neovim
 ```
 
-These render like built-in fields (`Status: ready`) with the configured label color. You can place them anywhere in the field list and mix them with separators. No command execution — values are static strings only.
+These render like built-in fields (`Pronouns: he/him`) with the configured label color. You can place them anywhere in the field list and mix them with separators. No command execution — values are static strings only.
 
 Text preserves UTF-8 and ANSI SGR colors, but discards malformed UTF-8 and
 terminal control characters such as clipboard-setting escapes.
