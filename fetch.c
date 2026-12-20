@@ -2650,7 +2650,11 @@ static int str_ci_contains(const char *haystack, const char *needle) {
   return 0;
 }
 
-static int amd_name_is_igpu(const char *name) {
+// Better to show no [Integrated]/[Discrete] tag than a wrong one.
+enum gpu_kind { GPU_UNKNOWN = -1, GPU_DISCRETE = 0, GPU_INTEGRATED = 1 };
+
+// Last resort for AMD, when the driver can't be asked: go by the name alone.
+static int amd_name_gpu_kind(const char *name) {
   static const char *codenames[] = {
       "Raphael",     "Phoenix",     "Phoenix2",  "Hawk Point",
       "Renoir",      "Cezanne",     "Rembrandt", "Picasso",
@@ -2659,13 +2663,14 @@ static int amd_name_is_igpu(const char *name) {
       NULL};
   for (int i = 0; codenames[i]; i++)
     if (str_ci_contains(name, codenames[i]))
-      return 1;
+      return GPU_INTEGRATED;
 
   if (str_ci_contains(name, "RX ") || str_ci_contains(name, "Pro ") ||
       str_ci_contains(name, "Instinct"))
-    return 0;
-  if (str_ci_contains(name, "Graphics"))
-    return 1;
+    return GPU_DISCRETE;
+  // "Radeon Graphics" is what AMD calls its integrated GPUs. 
+  if (str_ci_contains(name, "Radeon Graphics"))
+    return GPU_INTEGRATED;
   const char *r = strstr(name, "Radeon ");
   if (r) {
     r += 7;
@@ -2676,9 +2681,9 @@ static int amd_name_is_igpu(const char *name) {
     char after = suffix ? r[digits + 1] : '\0';
     if (digits >= 3 && (suffix == 'M' || suffix == 'S') &&
         (after == '\0' || after == ' ' || after == '/'))
-      return 1;
+      return GPU_INTEGRATED;
   }
-  return 0;
+  return GPU_UNKNOWN;
 }
 
 // Minimal copy of struct drm_amdgpu_info from amdgpu_drm.h, enough to ask
@@ -2747,6 +2752,43 @@ static int amdgpu_is_apu(const char *card, unsigned want_device_id) {
   uint64_t flags;
   memcpy(&flags, info + AMDGPU_MIN_IDS_FLAGS_OFFSET, sizeof(flags));
   return (flags & AMDGPU_MIN_IDS_FLAGS_FUSION) ? 1 : 0;
+}
+
+// Bus number from a PCI slot name ("DDDD:BB:DD.F"), -1 if it isn't one.
+static int pci_slot_bus(const char *slot) {
+  unsigned domain, bus, dev, fn;
+  if (sscanf(slot, "%x:%x:%x.%x", &domain, &bus, &dev, &fn) != 4)
+    return -1;
+  return (int)bus;
+}
+
+// Intel's integrated GPUs are part of the CPU/PCH, so they hang directly off
+// the root bus (bus 00), usually as 00:02.0, though the device number isn't
+// relied on. Arc and Data Center cards run on the same drivers but sit behind
+// a PCIe bridge, so their bus is not 00. 
+static int intel_gpu_kind(const char *slot) {
+  int bus = pci_slot_bus(slot);
+  if (bus < 0)
+    return GPU_UNKNOWN;
+  return bus == 0 ? GPU_INTEGRATED : GPU_DISCRETE;
+}
+
+// The [Integrated]/[Discrete] tag for a GPU, or "" when there is no good
+// basis for one. amd_apu is amdgpu_is_apu()'s answer: 1 or 0 if the driver
+// said, -1 if it couldn't be asked, in which case the AMD name decides.
+static const char *classify_gpu(const char *driver, const char *slot,
+                                const char *name, int amd_apu) {
+  int kind = GPU_UNKNOWN;
+  if (!strcmp(driver, "i915") || !strcmp(driver, "xe"))
+    kind = intel_gpu_kind(slot);
+  else if (!strcmp(driver, "nvidia") || !strcmp(driver, "nouveau"))
+    kind = GPU_DISCRETE;
+  else if (!strcmp(driver, "amdgpu"))
+    kind = amd_apu >= 0 ? (amd_apu ? GPU_INTEGRATED : GPU_DISCRETE)
+                        : amd_name_gpu_kind(name);
+  return kind == GPU_INTEGRATED ? "Integrated"
+         : kind == GPU_DISCRETE ? "Discrete"
+                                : "";
 }
 #endif
 
@@ -2872,26 +2914,18 @@ static void gather_gpu(void) {
     }
 
     if (!type[0]) {
-      if (!strcmp(driver, "i915") || !strcmp(driver, "xe")) {
-        // Intel's integrated GPU always sits at 0000:00:02.0; Arc cards
-        // (same drivers) don't. No slot info means keep the old answer.
-        type = (!slot[0] || strcmp(slot, "0000:00:02.0") == 0) ? "Integrated"
-                                                               : "Discrete";
-      } else if (!strcmp(driver, "nvidia") || !strcmp(driver, "nouveau")) {
-        type = "Discrete";
-      } else if (!strcmp(driver, "amdgpu")) {
-        // Ask the driver first (PCI_ID is "VVVV:DDDD"; DDDD is the device
-        // id the kernel should echo back). The name heuristic is only the
-        // fallback for when the render node isn't accessible.
+      // For AMD the driver is asked first (PCI_ID is "VVVV:DDDD", DDDD is the
+      // device id the kernel should echo back). Whatever it can't say is left
+      // to classify_gpu(), which falls back to the name.
+      int apu = -1;
+      if (!strcmp(driver, "amdgpu")) {
         unsigned want = 0;
         const char *colon = strchr(pci_id, ':');
         if (colon)
           want = (unsigned)strtoul(colon + 1, NULL, 16);
-        int apu = amdgpu_is_apu(ent->d_name, want);
-        if (apu < 0)
-          apu = amd_name_is_igpu(name);
-        type = apu ? "Integrated" : "Discrete";
+        apu = amdgpu_is_apu(ent->d_name, want);
       }
+      type = classify_gpu(driver, slot, name, apu);
     }
 
     if (!name[0])
