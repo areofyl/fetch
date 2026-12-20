@@ -2,7 +2,7 @@
   <service name="download_url">
     <param name="host">github.com</param>
     <param name="protocol">https</param>
-    <param name="path">/areofyl/fetch/archive/refs/tags/v3.0.0.tar.gz</param>
+    <param name="path">/RealOrangeKun/fetch/archive/refs/heads/main.tar.gz</param>
     <param name="filename">fetch-3.0.0.tar.gz</param>
   </service>
 </services>
