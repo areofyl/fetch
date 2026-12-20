@@ -2709,7 +2709,11 @@ static int str_ci_contains(const char *haystack, const char *needle) {
   return 0;
 }
 
-static int amd_name_is_igpu(const char *name) {
+// Better to show no [Integrated]/[Discrete] tag than a wrong one.
+enum gpu_kind { GPU_UNKNOWN = -1, GPU_DISCRETE = 0, GPU_INTEGRATED = 1 };
+
+// Last resort for AMD, when the driver can't be asked: go by the name alone.
+static int amd_name_gpu_kind(const char *name) {
   static const char *codenames[] = {
       "Raphael",     "Phoenix",     "Phoenix2",  "Hawk Point",
       "Renoir",      "Cezanne",     "Rembrandt", "Picasso",
@@ -2718,8 +2722,112 @@ static int amd_name_is_igpu(const char *name) {
       NULL};
   for (int i = 0; codenames[i]; i++)
     if (str_ci_contains(name, codenames[i]))
-      return 1;
-  return 0;
+      return GPU_INTEGRATED;
+
+  if (str_ci_contains(name, "RX ") || str_ci_contains(name, "Pro ") ||
+      str_ci_contains(name, "Instinct"))
+    return GPU_DISCRETE;
+  // "Radeon Graphics" is what AMD calls its integrated GPUs. 
+  if (str_ci_contains(name, "Radeon Graphics"))
+    return GPU_INTEGRATED;
+  const char *r = strstr(name, "Radeon ");
+  if (r) {
+    r += 7;
+    int digits = 0;
+    while (r[digits] >= '0' && r[digits] <= '9')
+      digits++;
+    char suffix = r[digits];
+    char after = suffix ? r[digits + 1] : '\0';
+    if (digits >= 3 && (suffix == 'M' || suffix == 'S') &&
+        (after == '\0' || after == ' ' || after == '/'))
+      return GPU_INTEGRATED;
+  }
+  return GPU_UNKNOWN;
+}
+
+// Minimal copy of struct drm_amdgpu_info from amdgpu_drm.h, enough to ask
+// the kernel for AMDGPU_INFO_DEV_INFO without depending on libdrm.
+struct amdgpu_info_min {
+  uint64_t return_pointer;
+  uint32_t return_size;
+  uint32_t query;
+  uint32_t request_union[4]; // unused for DEV_INFO
+};
+#define AMDGPU_MIN_INFO _IOW('d', 0x40 + 0x05, struct amdgpu_info_min)
+#define AMDGPU_MIN_INFO_DEV_INFO 0x16
+#define AMDGPU_MIN_IDS_FLAGS_OFFSET 136 // offsetof(drm_amdgpu_info_device, ids_flags)
+#define AMDGPU_MIN_IDS_FLAGS_FUSION 0x1 // set on APUs
+
+// AMDGPU_INFO is DRM_AUTH, which a second opener of the card node fails
+// unless it's master. The render node is always allowed, so find that.
+static int find_render_node(const char *card, char *out, size_t outsz) {
+  char path[320];
+  snprintf(path, sizeof(path), "/sys/class/drm/%s/device/drm", card);
+  DIR *d = opendir(path);
+  if (!d)
+    return 0;
+  struct dirent *e;
+  int found = 0;
+  while ((e = readdir(d))) {
+    if (strncmp(e->d_name, "renderD", 7) == 0) {
+      snprintf(out, outsz, "/dev/dri/%s", e->d_name);
+      found = 1;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
+// Returns 1 if the GPU is an APU (integrated), 0 if discrete, -1 if the
+// driver couldn't be asked. want_device_id (from PCI_ID, 0 = skip) is
+// checked against what the kernel reports, so a layout mismatch falls back
+// to the name heuristic instead of returning garbage.
+static int amdgpu_is_apu(const char *card, unsigned want_device_id) {
+  char node[300];
+  if (!find_render_node(card, node, sizeof(node)))
+    return -1;
+  int fd = open(node, O_RDWR | O_CLOEXEC);
+  if (fd < 0)
+    return -1;
+
+  unsigned char info[512];
+  memset(info, 0, sizeof(info));
+  struct amdgpu_info_min req;
+  memset(&req, 0, sizeof(req));
+  req.return_pointer = (uint64_t)(uintptr_t)info;
+  req.return_size = sizeof(info);
+  req.query = AMDGPU_MIN_INFO_DEV_INFO;
+  int ret = ioctl(fd, AMDGPU_MIN_INFO, &req);
+  close(fd);
+  if (ret != 0)
+    return -1;
+
+  uint32_t device_id;
+  memcpy(&device_id, info, sizeof(device_id));
+  if (want_device_id && device_id != want_device_id)
+    return -1;
+
+  uint64_t flags;
+  memcpy(&flags, info + AMDGPU_MIN_IDS_FLAGS_OFFSET, sizeof(flags));
+  return (flags & AMDGPU_MIN_IDS_FLAGS_FUSION) ? 1 : 0;
+}
+
+// The [Integrated]/[Discrete] tag for a GPU, or "" when there is no good
+// basis for one. amd_apu is amdgpu_is_apu()'s answer: 1 or 0 if the driver
+// said, -1 if it couldn't be asked, in which case the AMD name decides.
+static const char *classify_gpu(const char *driver, const char *name, int amd_apu) {
+  int kind = GPU_UNKNOWN;
+  if (!strcmp(driver, "i915") || !strcmp(driver, "xe"))
+    kind = GPU_INTEGRATED; 
+  else if (!strcmp(driver, "nvidia") || !strcmp(driver, "nouveau"))
+    kind = GPU_DISCRETE;
+  else if (!strcmp(driver, "amdgpu"))
+    kind = amd_apu >= 0 ? (amd_apu ? GPU_INTEGRATED : GPU_DISCRETE)
+                        : amd_name_gpu_kind(name);
+  return kind == GPU_INTEGRATED ? "Integrated"
+         : kind == GPU_DISCRETE ? "Discrete"
+                                : "";
 }
 #endif
 
@@ -2839,12 +2947,18 @@ static void gather_gpu(void) {
     }
 
     if (!type[0]) {
-      if (!strcmp(driver, "i915") || !strcmp(driver, "xe"))
-        type = "Integrated";
-      else if (!strcmp(driver, "nvidia") || !strcmp(driver, "nouveau"))
-        type = "Discrete";
-      else if (!strcmp(driver, "amdgpu"))
-        type = amd_name_is_igpu(name) ? "Integrated" : "Discrete";
+      // For AMD the driver is asked first (PCI_ID is "VVVV:DDDD", DDDD is the
+      // device id the kernel should echo back). Whatever it can't say is left
+      // to classify_gpu(), which falls back to the name.
+      int apu = -1;
+      if (!strcmp(driver, "amdgpu")) {
+        unsigned want = 0;
+        const char *colon = strchr(pci_id, ':');
+        if (colon)
+          want = (unsigned)strtoul(colon + 1, NULL, 16);
+        apu = amdgpu_is_apu(ent->d_name, want);
+      }
+      type = classify_gpu(driver, name, apu);
     }
 
     if (!name[0])

@@ -352,6 +352,46 @@ static void test_terminal_text(void) {
   CHECK(strcmp(shading_chars[1], "█") == 0);
 }
 
+#ifndef __APPLE__
+static int gpu_tag_is(const char *driver, const char *name, int amd_apu,
+                      const char *want) {
+  return strcmp(classify_gpu(driver, name, amd_apu), want) == 0;
+}
+
+static void test_gpu_classification(void) {
+  CHECK(gpu_tag_is("nvidia", "AD106M [GeForce RTX 4070]", -1, "Discrete"));
+  CHECK(gpu_tag_is("nouveau", "NVIDIA GPU", -1, "Discrete"));
+  CHECK(gpu_tag_is("radeon", "AMD Graphics", -1, ""));
+  CHECK(gpu_tag_is("", "Some GPU", -1, ""));
+
+  // AMD: when the driver answers, that takes priority over what the name suggests
+  CHECK(gpu_tag_is("amdgpu", "Navi 31 [Radeon RX 7900 XTX]", 1, "Integrated"));
+  CHECK(gpu_tag_is("amdgpu", "Phoenix1", 0, "Discrete"));
+
+  // AMD: the driver couldn't be asked (-1), so the name decides
+  CHECK(gpu_tag_is("amdgpu", "Navi 31 [Radeon RX 7900 XTX]", -1, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Navi 33 [Radeon RX 7600M]", -1, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Vega 20 [Radeon Pro VII]", -1, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Radeon PRO W7900 Graphics", -1, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Aldebaran/MI200 [Instinct MI210]", -1, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Phoenix1", -1, "Integrated"));
+  CHECK(gpu_tag_is("amdgpu", "Rembrandt [Radeon 680M]", -1, "Integrated"));
+  CHECK(gpu_tag_is("amdgpu", "Radeon 780M", -1, "Integrated"));
+  CHECK(gpu_tag_is("amdgpu", "AMD Radeon Graphics", -1, "Integrated"));
+
+  CHECK(gpu_tag_is("amdgpu", "AMD Graphics", -1, ""));
+  CHECK(gpu_tag_is("amdgpu", "Some Graphics Card", -1, ""));
+  CHECK(gpu_tag_is("amdgpu", "", -1, ""));
+
+  // The driver query really failing: no such card, so no render node to open
+  int apu = amdgpu_is_apu("card-does-not-exist", 0);
+  CHECK(apu == -1);
+  CHECK(gpu_tag_is("amdgpu", "Navi 31 [Radeon RX 7900 XTX]", apu, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Phoenix1", apu, "Integrated"));
+  CHECK(gpu_tag_is("amdgpu", "AMD Graphics", apu, ""));
+}
+#endif
+
 static int ring_point_count(int solid) {
   logo_rows = 3;
   strcpy(logo_data[0], "MMM");
@@ -411,6 +451,9 @@ int main(void) {
   test_truncated_utf8();
   test_hostname_termination();
   test_terminal_text();
+#ifndef __APPLE__
+  test_gpu_classification();
+#endif
   test_solid_edges();
 #ifndef __APPLE__
   test_pci_ids_lookup();
