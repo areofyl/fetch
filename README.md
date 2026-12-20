@@ -22,6 +22,18 @@ Press any key to stop. The keypress passes through to the shell, so it
 works as a startup fetch. Ctrl-C works too (but is less cool). Click and
 drag the logo to rotate it by hand, release to fling it spinning.
 
+### Upgrading from 2.x
+
+`--infinite` is gone. Running `fetch` now keeps the animation going until
+you press a key, so remove `--infinite` from your shell startup command.
+For scripts or anything that should stop on its own, use `--frames <n>`
+or `--duration <seconds>`:
+
+```
+fetch --frames 1
+fetch --duration 5
+```
+
 ## Install
 
 ```
@@ -197,12 +209,16 @@ not required:
 - **Theme/Icons/Font** - `~/.config/gtk-3.0/settings.ini`, `~/.gtkrc-2.0`, and Qt (`qt6ct`/`qt5ct`, `~/.config/kdeglobals`) on Linux, `defaults read` (macOS)
 - **Cursor** - `~/.config/gtk-3.0/settings.ini` (Linux only)
 - **CPU** - `/proc/cpuinfo`, device-tree (Apple Silicon), or `sysctl` (macOS)
-- **GPU** - DRM + `lspci` for full names (Linux), `system_profiler` (macOS)
+- **GPU** - DRM + `pci.ids`, falling back to `lspci` for full names (Linux), `system_profiler` (macOS)
 - **Memory/Swap** - `/proc/meminfo` (Linux), `vm_stat` (macOS)
 - **Disk** - `statvfs()` + `/proc/mounts` (Linux), `getmntinfo` (macOS) – supports multiple mount points via config
 - **Battery** - `energy_now/energy_full` plus `model_name` (Linux), IOKit (macOS)
 - **Power Profile** - `/sys/firmware/acpi/platform_profile`, fallback `powerprofilesctl get 2>/dev/null` (Linux)
 - **Local IP** - `getifaddrs()`
+
+On Linux, all detected batteries are shown, with internal batteries first.
+Disconnected devices keep their row and show `Disconnected`. Devices connected
+after startup won't get a new row until you restart fetch.
 
 Stats like memory, battery, and uptime update in real-time while the logo spins.
 
