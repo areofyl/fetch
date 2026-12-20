@@ -150,57 +150,42 @@ static void test_terminal_text(void) {
 }
 
 #ifndef __APPLE__
-static int gpu_tag_is(const char *driver, const char *slot, const char *name,
-                      int amd_apu, const char *want) {
-  return strcmp(classify_gpu(driver, slot, name, amd_apu), want) == 0;
+static int gpu_tag_is(const char *driver, const char *name, int amd_apu,
+                      const char *want) {
+  return strcmp(classify_gpu(driver, name, amd_apu), want) == 0;
 }
 
 static void test_gpu_classification(void) {
-  // Intel: an integrated GPU sits on the root bus, whatever its device
-  // number, a card behind a PCIe bridge is discrete.
-  CHECK(gpu_tag_is("i915", "0000:00:02.0", "Intel UHD Graphics", -1, "Integrated"));
-  CHECK(gpu_tag_is("xe", "0000:00:02.0", "Intel Iris Xe Graphics", -1, "Integrated"));
-  CHECK(gpu_tag_is("i915", "0000:00:03.0", "Intel Graphics", -1, "Integrated"));
-  CHECK(gpu_tag_is("xe", "0000:00:02.0", "Intel Arc Graphics", -1, "Integrated"));
-  CHECK(gpu_tag_is("i915", "0000:03:00.0", "DG2 [Arc A380]", -1, "Discrete"));
-  CHECK(gpu_tag_is("xe", "0000:e1:00.0", "Battlemage [Arc B580]", -1, "Discrete"));
-  CHECK(gpu_tag_is("i915", "", "Intel Graphics", -1, ""));
-  CHECK(gpu_tag_is("xe", "bogus", "Intel Graphics", -1, ""));
-  CHECK(pci_slot_bus("0000:03:00.0") == 3);
-  CHECK(pci_slot_bus("0000:00:02.0") == 0);
-  CHECK(pci_slot_bus("bogus") == -1);
-  CHECK(pci_slot_bus("") == -1);
-
-  CHECK(gpu_tag_is("nvidia", "", "AD106M [GeForce RTX 4070]", -1, "Discrete"));
-  CHECK(gpu_tag_is("nouveau", "", "NVIDIA GPU", -1, "Discrete"));
-  CHECK(gpu_tag_is("radeon", "", "AMD Graphics", -1, ""));
-  CHECK(gpu_tag_is("", "", "Some GPU", -1, ""));
+  CHECK(gpu_tag_is("nvidia", "AD106M [GeForce RTX 4070]", -1, "Discrete"));
+  CHECK(gpu_tag_is("nouveau", "NVIDIA GPU", -1, "Discrete"));
+  CHECK(gpu_tag_is("radeon", "AMD Graphics", -1, ""));
+  CHECK(gpu_tag_is("", "Some GPU", -1, ""));
 
   // AMD: when the driver answers, that takes priority over what the name suggests
-  CHECK(gpu_tag_is("amdgpu", "", "Navi 31 [Radeon RX 7900 XTX]", 1, "Integrated"));
-  CHECK(gpu_tag_is("amdgpu", "", "Phoenix1", 0, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Navi 31 [Radeon RX 7900 XTX]", 1, "Integrated"));
+  CHECK(gpu_tag_is("amdgpu", "Phoenix1", 0, "Discrete"));
 
   // AMD: the driver couldn't be asked (-1), so the name decides
-  CHECK(gpu_tag_is("amdgpu", "", "Navi 31 [Radeon RX 7900 XTX]", -1, "Discrete"));
-  CHECK(gpu_tag_is("amdgpu", "", "Navi 33 [Radeon RX 7600M]", -1, "Discrete"));
-  CHECK(gpu_tag_is("amdgpu", "", "Vega 20 [Radeon Pro VII]", -1, "Discrete"));
-  CHECK(gpu_tag_is("amdgpu", "", "Radeon PRO W7900 Graphics", -1, "Discrete"));
-  CHECK(gpu_tag_is("amdgpu", "", "Aldebaran/MI200 [Instinct MI210]", -1, "Discrete"));
-  CHECK(gpu_tag_is("amdgpu", "", "Phoenix1", -1, "Integrated"));
-  CHECK(gpu_tag_is("amdgpu", "", "Rembrandt [Radeon 680M]", -1, "Integrated"));
-  CHECK(gpu_tag_is("amdgpu", "", "Radeon 780M", -1, "Integrated"));
-  CHECK(gpu_tag_is("amdgpu", "", "AMD Radeon Graphics", -1, "Integrated"));
+  CHECK(gpu_tag_is("amdgpu", "Navi 31 [Radeon RX 7900 XTX]", -1, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Navi 33 [Radeon RX 7600M]", -1, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Vega 20 [Radeon Pro VII]", -1, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Radeon PRO W7900 Graphics", -1, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Aldebaran/MI200 [Instinct MI210]", -1, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Phoenix1", -1, "Integrated"));
+  CHECK(gpu_tag_is("amdgpu", "Rembrandt [Radeon 680M]", -1, "Integrated"));
+  CHECK(gpu_tag_is("amdgpu", "Radeon 780M", -1, "Integrated"));
+  CHECK(gpu_tag_is("amdgpu", "AMD Radeon Graphics", -1, "Integrated"));
 
-  CHECK(gpu_tag_is("amdgpu", "", "AMD Graphics", -1, ""));
-  CHECK(gpu_tag_is("amdgpu", "", "Some Graphics Card", -1, ""));
-  CHECK(gpu_tag_is("amdgpu", "", "", -1, ""));
+  CHECK(gpu_tag_is("amdgpu", "AMD Graphics", -1, ""));
+  CHECK(gpu_tag_is("amdgpu", "Some Graphics Card", -1, ""));
+  CHECK(gpu_tag_is("amdgpu", "", -1, ""));
 
   // The driver query really failing: no such card, so no render node to open
   int apu = amdgpu_is_apu("card-does-not-exist", 0);
   CHECK(apu == -1);
-  CHECK(gpu_tag_is("amdgpu", "", "Navi 31 [Radeon RX 7900 XTX]", apu, "Discrete"));
-  CHECK(gpu_tag_is("amdgpu", "", "Phoenix1", apu, "Integrated"));
-  CHECK(gpu_tag_is("amdgpu", "", "AMD Graphics", apu, ""));
+  CHECK(gpu_tag_is("amdgpu", "Navi 31 [Radeon RX 7900 XTX]", apu, "Discrete"));
+  CHECK(gpu_tag_is("amdgpu", "Phoenix1", apu, "Integrated"));
+  CHECK(gpu_tag_is("amdgpu", "AMD Graphics", apu, ""));
 }
 #endif
 

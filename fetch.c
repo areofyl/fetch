@@ -2754,33 +2754,13 @@ static int amdgpu_is_apu(const char *card, unsigned want_device_id) {
   return (flags & AMDGPU_MIN_IDS_FLAGS_FUSION) ? 1 : 0;
 }
 
-// Bus number from a PCI slot name ("DDDD:BB:DD.F"), -1 if it isn't one.
-static int pci_slot_bus(const char *slot) {
-  unsigned domain, bus, dev, fn;
-  if (sscanf(slot, "%x:%x:%x.%x", &domain, &bus, &dev, &fn) != 4)
-    return -1;
-  return (int)bus;
-}
-
-// Intel's integrated GPUs are part of the CPU/PCH, so they hang directly off
-// the root bus (bus 00), usually as 00:02.0, though the device number isn't
-// relied on. Arc and Data Center cards run on the same drivers but sit behind
-// a PCIe bridge, so their bus is not 00. 
-static int intel_gpu_kind(const char *slot) {
-  int bus = pci_slot_bus(slot);
-  if (bus < 0)
-    return GPU_UNKNOWN;
-  return bus == 0 ? GPU_INTEGRATED : GPU_DISCRETE;
-}
-
 // The [Integrated]/[Discrete] tag for a GPU, or "" when there is no good
 // basis for one. amd_apu is amdgpu_is_apu()'s answer: 1 or 0 if the driver
 // said, -1 if it couldn't be asked, in which case the AMD name decides.
-static const char *classify_gpu(const char *driver, const char *slot,
-                                const char *name, int amd_apu) {
+static const char *classify_gpu(const char *driver, const char *name, int amd_apu) {
   int kind = GPU_UNKNOWN;
   if (!strcmp(driver, "i915") || !strcmp(driver, "xe"))
-    kind = intel_gpu_kind(slot);
+    kind = GPU_INTEGRATED; 
   else if (!strcmp(driver, "nvidia") || !strcmp(driver, "nouveau"))
     kind = GPU_DISCRETE;
   else if (!strcmp(driver, "amdgpu"))
@@ -2840,7 +2820,7 @@ static void gather_gpu(void) {
     FILE *fp = fopen(path, "r");
     if (!fp)
       continue;
-    char driver[32] = "", pci_id[16] = "", compat[64] = "", slot[16] = "";
+    char driver[32] = "", pci_id[16] = "", compat[64] = "";
     char buf[256];
     while (fgets(buf, sizeof(buf), fp)) {
       if (strncmp(buf, "DRIVER=", 7) == 0) {
@@ -2855,12 +2835,6 @@ static void gather_gpu(void) {
         while (l > 0 && (v[l - 1] == '\n' || v[l - 1] == '\r'))
           v[--l] = '\0';
         strncpy(pci_id, v, sizeof(pci_id) - 1);
-      } else if (strncmp(buf, "PCI_SLOT_NAME=", 14) == 0) {
-        char *v = buf + 14;
-        int l = strlen(v);
-        while (l > 0 && (v[l - 1] == '\n' || v[l - 1] == '\r'))
-          v[--l] = '\0';
-        strncpy(slot, v, sizeof(slot) - 1);
       } else if (strncmp(buf, "OF_COMPATIBLE_0=", 16) == 0) {
         char *v = buf + 16;
         int l = strlen(v);
@@ -2925,7 +2899,7 @@ static void gather_gpu(void) {
           want = (unsigned)strtoul(colon + 1, NULL, 16);
         apu = amdgpu_is_apu(ent->d_name, want);
       }
-      type = classify_gpu(driver, slot, name, apu);
+      type = classify_gpu(driver, name, apu);
     }
 
     if (!name[0])
