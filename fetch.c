@@ -1345,7 +1345,7 @@ static void add_line(const char *line) {
 
 static int box_width = 0; // >0 once box_wrap_lines() has run
 // Added to the field's line on a refresh tick. Always 0 except while
-// gather_battery() refreshes one line per battery.
+// gather_battery() refreshes one line per battery row.
 static int refresh_offset = 0;
 
 static void add_info(const char *label, const char *fmt, ...) {
@@ -1365,6 +1365,10 @@ static void add_info(const char *label, const char *fmt, ...) {
   // don't overwrite themselves).
   if (is_refresh_pass && current_field >= 0 && field_line[current_field] >= 0) {
     int idx = field_line[current_field] + refresh_offset;
+    // A row can sit past the last line (clipped when the box was built) or
+    // on the box's bottom border; there is nothing to update then.
+    if (idx >= fetch_line_count - (box_width > 0 ? 1 : 0))
+      return;
     if (box_width > 0) {
       int w = visible_width(line);
       int pad = box_width - w;
@@ -2967,101 +2971,100 @@ static void gather_disk(void) {
 }
 
 #if !(defined(__APPLE__) && !defined(LEGACY_IOKIT))
+#define MAX_BATTERIES 16
+#define BAT_NAME_SIZE 64
+
+// Where the batteries live. A variable so the tests can point it at a fake tree.
+static const char *power_supply_dir = "/sys/class/power_supply";
+
 struct bat_entry {
-  char name[64];
+  char name[BAT_NAME_SIZE];
   int peripheral;
 };
 
-// Lines the battery field occupies, recorded on the initial pass so the
-// refresh tick can update each battery's line in place.
-static int battery_line_count = 0;
+// One row per battery shown, in the order of the initial pass. A row keeps
+// its device and label for the whole run, so a refresh updates the same line
+// for the same device however the other devices come and go.
+static struct {
+  char name[BAT_NAME_SIZE];
+  char label[80];
+} battery_rows[MAX_BATTERIES];
+static int battery_row_count = 0;
 
-// Prints one line for a single /sys/class/power_supply/<bat_name> entry.
-static void gather_one_battery(const char *bat_name) {
-  char path[256];
-  FILE *fp;
+static void copy_bat_name(char *dst, const char *src) {
+  snprintf(dst, BAT_NAME_SIZE, "%.*s", BAT_NAME_SIZE - 1, src);
+}
+
+static void battery_path(char *out, size_t size, const char *bat_name,
+                         const char *file) {
+  snprintf(out, size, "%s/%s/%s", power_supply_dir, bat_name, file);
+}
+
+static int read_battery_long(const char *bat_name, const char *file,
+                             long *out) {
+  char path[PATH_MAX];
+  battery_path(path, sizeof(path), bat_name, file);
+  FILE *fp = fopen(path, "r");
+  if (!fp)
+    return 0;
+  int ok = fscanf(fp, "%ld", out) == 1;
+  fclose(fp);
+  return ok;
+}
+
+// "Battery (<model>)", or "Battery (<sysfs name>)" if the device has no
+// model or manufacturer to show.
+static void battery_label(const char *bat_name, char *label, size_t size) {
+  char path[PATH_MAX], model[64] = "";
+  battery_path(path, sizeof(path), bat_name, "model_name");
+  if (!try_read_first_line(path, model, sizeof(model))) {
+    battery_path(path, sizeof(path), bat_name, "manufacturer");
+    try_read_first_line(path, model, sizeof(model));
+  }
+  int len = strlen(model);
+  while (len > 0 && model[len - 1] == ' ')
+    model[--len] = '\0';
+  snprintf(label, size, "Battery (%s)", model[0] ? model : bat_name);
+}
+
+// Prints one line for a single power_supply entry. Returns 1 if there was a
+// reading to show.
+static int gather_one_battery(const char *bat_name) {
+  char path[PATH_MAX];
   int capacity = -1;
   char status[32] = "";
 
   // Prefer energy_now/energy_full for accurate percentage
   long energy_now = 0, energy_full = 0;
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/energy_now",
-           bat_name);
-  fp = fopen(path, "r");
-  if (fp) {
-    if (fscanf(fp, "%ld", &energy_now) != 1)
-      energy_now = 0;
-    fclose(fp);
-  }
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/energy_full",
-           bat_name);
-  fp = fopen(path, "r");
-  if (fp) {
-    if (fscanf(fp, "%ld", &energy_full) != 1)
-      energy_full = 0;
-    fclose(fp);
-  }
+  read_battery_long(bat_name, "energy_now", &energy_now);
+  read_battery_long(bat_name, "energy_full", &energy_full);
   if (energy_full > 0)
     capacity = (int)(energy_now * 100 / energy_full);
 
   // Fall back to charge_now/charge_full
   if (capacity < 0) {
     long charge_now = 0, charge_full = 0;
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/charge_now",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%ld", &charge_now) != 1)
-        charge_now = 0;
-      fclose(fp);
-    }
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/charge_full",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%ld", &charge_full) != 1)
-        charge_full = 0;
-      fclose(fp);
-    }
+    read_battery_long(bat_name, "charge_now", &charge_now);
+    read_battery_long(bat_name, "charge_full", &charge_full);
     if (charge_full > 0)
       capacity = (int)(charge_now * 100 / charge_full);
   }
 
-  // Last resort: capacity file
+  // Last resort: capacity file (what peripherals like mice usually expose)
   if (capacity < 0) {
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%d", &capacity) != 1)
-        capacity = -1;
-      fclose(fp);
-    }
+    long value;
+    if (read_battery_long(bat_name, "capacity", &value))
+      capacity = (int)value;
   }
 
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/status", bat_name);
-  fp = fopen(path, "r");
-  if (fp) {
-    if (fgets(status, sizeof(status), fp)) {
-      int len = strlen(status);
-      while (len > 0 && (status[len - 1] == '\n' || status[len - 1] == '\r'))
-        status[--len] = '\0';
-    }
-    fclose(fp);
-  }
+  battery_path(path, sizeof(path), bat_name, "status");
+  try_read_first_line(path, status, sizeof(status));
 
   // Get time remaining estimate from power_now
   char time_str[64] = "";
   if (energy_now > 0) {
     long power_now = 0;
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/power_now",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%ld", &power_now) != 1)
-        power_now = 0;
-      fclose(fp);
-    }
+    read_battery_long(bat_name, "power_now", &power_now);
     // power_now is negative when discharging on some systems
     if (power_now < 0)
       power_now = -power_now;
@@ -3078,41 +3081,117 @@ static void gather_one_battery(const char *bat_name) {
     }
   }
 
-  char model[64] = "";
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/model_name",
-           bat_name);
-  fp = fopen(path, "r");
-  if (!fp) {
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/manufacturer",
-             bat_name);
-    fp = fopen(path, "r");
-  }
-  if (fp) {
-    if (fgets(model, sizeof(model), fp)) {
-      int len = strlen(model);
-      while (len > 0 && (model[len - 1] == '\n' || model[len - 1] == '\r' ||
-                         model[len - 1] == ' '))
-        model[--len] = '\0';
-    }
-    fclose(fp);
-  }
+  if (capacity < 0)
+    return 0;
 
   char label[80];
-  if (model[0])
-    snprintf(label, sizeof(label), "Battery (%s)", model);
+  battery_label(bat_name, label, sizeof(label));
+  const char *color = capacity >= 50 ? "32" : capacity >= 20 ? "93" : "31";
+  if (time_str[0] && status[0])
+    add_info(label, "\033[%sm%d%%\033[0m (%s) [%s]", color, capacity,
+             time_str, status);
+  else if (status[0])
+    add_info(label, "\033[%sm%d%%\033[0m [%s]", color, capacity, status);
   else
-    snprintf(label, sizeof(label), "Battery (%s)", bat_name);
+    add_info(label, "\033[%sm%d%%\033[0m", color, capacity);
+  return 1;
+}
 
-  if (capacity >= 0) {
-    const char *color = capacity >= 50 ? "32" : capacity >= 20 ? "93" : "31";
-    if (time_str[0] && status[0])
-      add_info(label, "\033[%sm%d%%\033[0m (%s) [%s]", color, capacity,
-               time_str, status);
-    else if (status[0])
-      add_info(label, "\033[%sm%d%%\033[0m [%s]", color, capacity, status);
-    else
-      add_info(label, "\033[%sm%d%%\033[0m", color, capacity);
+// Lists the batteries under power_supply_dir: internal ones first, then
+// peripherals (mice, keyboards, controllers, ...), each group sorted by name.
+static int list_batteries(struct bat_entry *bats, int max) {
+  DIR *psd = opendir(power_supply_dir);
+  if (!psd)
+    return 0;
+  int n = 0;
+  struct dirent *psent;
+  while ((psent = readdir(psd)) && n < max) {
+    if (psent->d_name[0] == '.' || strlen(psent->d_name) >= sizeof(bats[n].name))
+      continue;
+
+    char path[PATH_MAX], buf[32];
+    battery_path(path, sizeof(path), psent->d_name, "type");
+    if (!try_read_first_line(path, buf, sizeof(buf)) ||
+        strcasecmp(buf, "Battery") != 0)
+      continue; // skips AC adapters, USB-C ports, UPS, ...
+
+    // Needs at least a capacity reading to be worth showing
+    battery_path(path, sizeof(path), psent->d_name, "capacity");
+    if (access(path, R_OK) != 0)
+      continue;
+
+    // scope = "Device" marks a peripheral; "System" or missing means internal
+    battery_path(path, sizeof(path), psent->d_name, "scope");
+    int peripheral = try_read_first_line(path, buf, sizeof(buf)) &&
+                     strcasecmp(buf, "Device") == 0;
+
+    copy_bat_name(bats[n].name, psent->d_name);
+    bats[n].peripheral = peripheral;
+    n++;
   }
+  closedir(psd);
+
+  // Insertion sort: internal before peripheral, then by name
+  for (int i = 1; i < n; i++) {
+    struct bat_entry key = bats[i];
+    int j = i - 1;
+    while (j >= 0 && (bats[j].peripheral > key.peripheral ||
+                      (bats[j].peripheral == key.peripheral &&
+                       strcmp(bats[j].name, key.name) > 0))) {
+      bats[j + 1] = bats[j];
+      j--;
+    }
+    bats[j + 1] = key;
+  }
+  return n;
+}
+
+// Refresh tick: update every row from the device it was created for.
+//  - A device that is still listed keeps its row, whatever else changed.
+//  - One that is gone gets "Disconnected" on its row. The row stays, since
+//    removing it would shift every line below it.
+//  - A gone device whose model comes back under another sysfs name (e.g.
+//    hidpp_battery_0 -> hidpp_battery_1) takes its old row back.
+//  - A device that wasn't there at startup has no row and is ignored until
+//    fetch is restarted.
+static void refresh_batteries(const struct bat_entry *bats, int n) {
+  int claimed[MAX_BATTERIES] = {0};
+  int match[MAX_BATTERIES];
+
+  for (int r = 0; r < battery_row_count; r++) {
+    match[r] = -1;
+    for (int i = 0; i < n; i++)
+      if (!claimed[i] && strcmp(battery_rows[r].name, bats[i].name) == 0) {
+        match[r] = i;
+        claimed[i] = 1;
+        break;
+      }
+  }
+  for (int r = 0; r < battery_row_count; r++) {
+    if (match[r] >= 0)
+      continue;
+    for (int i = 0; i < n; i++) {
+      char label[80];
+      if (claimed[i])
+        continue;
+      battery_label(bats[i].name, label, sizeof(label));
+      if (strcmp(label, battery_rows[r].label) == 0) {
+        match[r] = i;
+        claimed[i] = 1;
+        copy_bat_name(battery_rows[r].name, bats[i].name);
+        break;
+      }
+    }
+  }
+
+  for (int r = 0; r < battery_row_count; r++) {
+    refresh_offset = r;
+    if (match[r] < 0)
+      add_info(battery_rows[r].label, "\033[90mDisconnected\033[0m");
+    else if (!gather_one_battery(bats[match[r]].name))
+      add_info(battery_rows[r].label, "\033[90mUnavailable\033[0m");
+  }
+  refresh_offset = 0;
 }
 #endif
 
@@ -3165,79 +3244,32 @@ static void gather_battery(void) {
   else
     add_info("Battery", "\033[%sm%d%%\033[0m", color, capacity);
 #else
-  // Collect every battery. Internal ones first, then peripherals
-  // (mice, keyboards, controllers, ...), each group sorted by name.
-  struct bat_entry bats[16];
-  int n = 0;
-
-  DIR *psd = opendir("/sys/class/power_supply");
-  if (!psd)
-    return;
-  struct dirent *psent;
-  while ((psent = readdir(psd)) && n < 16) {
-    if (psent->d_name[0] == '.')
-      continue;
-
-    char path[256], buf[32];
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/type",
-             psent->d_name);
-    if (!try_read_first_line(path, buf, sizeof(buf)) ||
-        strcasecmp(buf, "Battery") != 0)
-      continue; // skips AC adapters, USB-C ports, UPS, ...
-
-    // Needs at least a capacity reading to be worth showing
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity",
-             psent->d_name);
-    if (access(path, R_OK) != 0)
-      continue;
-
-    // scope = "Device" marks a peripheral; "System" or missing means internal
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/scope",
-             psent->d_name);
-    int peripheral = try_read_first_line(path, buf, sizeof(buf)) &&
-                     strcasecmp(buf, "Device") == 0;
-
-    strncpy(bats[n].name, psent->d_name, sizeof(bats[n].name) - 1);
-    bats[n].name[sizeof(bats[n].name) - 1] = '\0';
-    bats[n].peripheral = peripheral;
-    n++;
-  }
-  closedir(psd);
-
-  // Insertion sort: internal before peripheral, then by name
-  for (int i = 1; i < n; i++) {
-    struct bat_entry key = bats[i];
-    int j = i - 1;
-    while (j >= 0 && (bats[j].peripheral > key.peripheral ||
-                      (bats[j].peripheral == key.peripheral &&
-                       strcmp(bats[j].name, key.name) > 0))) {
-      bats[j + 1] = bats[j];
-      j--;
-    }
-    bats[j + 1] = key;
-  }
+  struct bat_entry bats[MAX_BATTERIES];
+  int n = list_batteries(bats, MAX_BATTERIES);
 
   if (is_refresh_pass) {
-    // Update the lines from the initial pass in place, one per battery.
-    // A battery that appeared since then is ignored until restart.
-    for (int i = 0; i < n && i < battery_line_count; i++) {
-      refresh_offset = i;
-      gather_one_battery(bats[i].name);
-    }
-    refresh_offset = 0;
+    refresh_batteries(bats, n);
     return;
   }
 
+  // Initial pass: one row per battery that has something to show.
+  battery_row_count = 0;
   int first_line = fetch_line_count;
-  for (int i = 0; i < n; i++)
+  for (int i = 0; i < n; i++) {
+    int before = fetch_line_count;
     gather_one_battery(bats[i].name);
+    if (fetch_line_count == before)
+      continue;
+    copy_bat_name(battery_rows[battery_row_count].name, bats[i].name);
+    battery_label(bats[i].name, battery_rows[battery_row_count].label,
+                  sizeof(battery_rows[0].label));
+    battery_row_count++;
+  }
 
   // add_info() points the field at the last line it emitted; point it at
-  // the first instead so the refresh can walk forward from there.
-  if (current_field == F_BATTERY && fetch_line_count > first_line) {
+  // the first instead so the refresh can walk the rows from there.
+  if (current_field == F_BATTERY && battery_row_count > 0)
     field_line[F_BATTERY] = first_line;
-    battery_line_count = fetch_line_count - first_line;
-  }
 #endif
 }
 

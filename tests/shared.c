@@ -90,6 +90,209 @@ static void test_box_without_title(void) {
   config_show_title = 1;
 }
 
+#if !(defined(__APPLE__) && !defined(LEGACY_IOKIT))
+#include <sys/stat.h>
+
+// A fake /sys/class/power_supply the battery gatherer is pointed at, so
+// devices can be connected and disconnected while a refresh is running.
+static char ps_root[PATH_MAX];
+
+static void ps_set(const char *dev, const char *file, const char *text) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/%s", ps_root, dev);
+  mkdir(path, 0700);
+  snprintf(path, sizeof(path), "%s/%s/%s", ps_root, dev, file);
+  FILE *fp = fopen(path, "w");
+  if (fp) {
+    fprintf(fp, "%s\n", text);
+    fclose(fp);
+  }
+}
+
+// (Re)creates a battery the way sysfs shows it. scope and model may be NULL.
+static void ps_battery(const char *dev, const char *scope, const char *model,
+                       int percent) {
+  char pct[16];
+  snprintf(pct, sizeof(pct), "%d", percent);
+  ps_set(dev, "type", "Battery");
+  if (scope)
+    ps_set(dev, "scope", scope);
+  if (model)
+    ps_set(dev, "model_name", model);
+  ps_set(dev, "capacity", pct);
+  ps_set(dev, "status", "Discharging");
+}
+
+static void ps_remove(const char *dev) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/%s", ps_root, dev);
+  DIR *d = opendir(path);
+  if (!d)
+    return;
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    if (e->d_name[0] == '.')
+      continue;
+    char file[PATH_MAX];
+    snprintf(file, sizeof(file), "%s/%s", path, e->d_name);
+    unlink(file);
+  }
+  closedir(d);
+  rmdir(path);
+}
+
+static void battery_start(void) {
+  fetch_line_count = 0;
+  for (int i = 0; i < F_COUNT; i++)
+    field_line[i] = -1;
+  box_width = 0;
+  is_refresh_pass = 0;
+  refresh_offset = 0;
+  current_field = F_BATTERY;
+  gather_battery();
+}
+
+static void battery_refresh(void) {
+  is_refresh_pass = 1;
+  current_field = F_BATTERY;
+  gather_battery();
+  is_refresh_pass = 0;
+  current_field = -1;
+}
+
+static int line_has(int i, const char *text) {
+  return strstr(fetch_lines[i], text) != NULL;
+}
+
+static int any_line_has(const char *text) {
+  for (int i = 0; i < fetch_line_count; i++)
+    if (line_has(i, text))
+      return 1;
+  return 0;
+}
+
+static void test_battery_rows(void) {
+  char tmpl[] = "/tmp/fetch-ps-XXXXXX";
+  if (!mkdtemp(tmpl)) {
+    CHECK(0 && "mkdtemp");
+    return;
+  }
+  snprintf(ps_root, sizeof(ps_root), "%s", tmpl);
+  power_supply_dir = ps_root;
+
+  // Every battery is listed, internal first even when a peripheral sorts
+  // ahead of it by name. AC adapters are not batteries.
+  ps_battery("BAT0", NULL, NULL, 88);
+  ps_battery("A_mouse", "Device", "Mouse", 65);
+  ps_set("AC", "type", "Mains");
+  battery_start();
+  CHECK(fetch_line_count == 2);
+  CHECK(field_line[F_BATTERY] == 0);
+  CHECK(line_has(0, "BAT0") && line_has(0, "88%"));
+  CHECK(line_has(1, "Mouse") && line_has(1, "65%"));
+  CHECK(!line_has(0, "Mouse"));
+  ps_remove("BAT0");
+  ps_remove("A_mouse");
+  ps_remove("AC");
+
+  // A peripheral disconnecting must neither leave its row stale nor let the
+  // next device slide up into it; it coming back must update the same row.
+  ps_battery("BAT0", "System", NULL, 88);
+  ps_battery("mouse0", "Device", "Mouse", 65);
+  ps_battery("pad0", "Device", "Pad", 40);
+  battery_start();
+  CHECK(fetch_line_count == 3);
+  ps_remove("mouse0");
+  ps_battery("BAT0", "System", NULL, 87);
+  ps_battery("pad0", "Device", "Pad", 39);
+  battery_refresh();
+  CHECK(fetch_line_count == 3);
+  CHECK(line_has(0, "BAT0") && line_has(0, "87%"));
+  CHECK(line_has(1, "Mouse") && line_has(1, "Disconnected"));
+  CHECK(!line_has(1, "65%"));
+  CHECK(line_has(2, "Pad") && line_has(2, "39%"));
+  CHECK(!line_has(2, "Disconnected"));
+  ps_battery("mouse0", "Device", "Mouse", 64);
+  battery_refresh();
+  CHECK(fetch_line_count == 3);
+  CHECK(line_has(1, "Mouse") && line_has(1, "64%"));
+  CHECK(!line_has(1, "Disconnected"));
+  CHECK(line_has(2, "Pad") && line_has(2, "39%"));
+  ps_remove("BAT0");
+  ps_remove("mouse0");
+  ps_remove("pad0");
+
+  // A device that connects after startup has no row. It must not take over
+  // another device's row or add a line, even if it sorts before it.
+  ps_battery("BAT0", "System", NULL, 88);
+  ps_battery("mouse0", "Device", "Mouse", 65);
+  battery_start();
+  CHECK(fetch_line_count == 2);
+  ps_battery("A_pad", "Device", "Pad", 40);
+  battery_refresh();
+  CHECK(fetch_line_count == 2);
+  CHECK(line_has(0, "BAT0") && line_has(0, "88%"));
+  CHECK(line_has(1, "Mouse") && line_has(1, "65%"));
+  CHECK(!any_line_has("Pad"));
+  ps_remove("BAT0");
+  ps_remove("mouse0");
+  ps_remove("A_pad");
+
+  // The same device coming back under another sysfs name (hidpp_battery_0
+  // -> hidpp_battery_1) gets its old row back.
+  ps_battery("BAT0", "System", NULL, 88);
+  ps_battery("hidpp_battery_0", "Device", "G502", 65);
+  battery_start();
+  CHECK(fetch_line_count == 2);
+  ps_remove("hidpp_battery_0");
+  battery_refresh();
+  CHECK(line_has(1, "G502") && line_has(1, "Disconnected"));
+  ps_battery("hidpp_battery_1", "Device", "G502", 60);
+  battery_refresh();
+  CHECK(fetch_line_count == 2);
+  CHECK(line_has(1, "G502") && line_has(1, "60%"));
+  CHECK(!line_has(1, "Disconnected"));
+  CHECK(line_has(0, "BAT0") && line_has(0, "88%"));
+  ps_remove("BAT0");
+  ps_remove("hidpp_battery_1");
+
+  // Inside the box: the rows are updated in place and the border is left alone.
+  config_show_title = 0;
+  ps_battery("BAT0", "System", NULL, 88);
+  ps_battery("mouse0", "Device", "Mouse", 65);
+  battery_start();
+  box_wrap_lines();
+  CHECK(fetch_line_count == 4);
+  CHECK(field_line[F_BATTERY] == 1);
+  ps_remove("mouse0");
+  battery_refresh();
+  CHECK(fetch_line_count == 4);
+  CHECK(line_has(1, "BAT0") && line_has(2, "Disconnected"));
+  CHECK(strstr(fetch_lines[3], "\xe2\x95\xb0") == fetch_lines[3]);
+  CHECK(visible_width(fetch_lines[2]) == box_width + 4);
+  box_width = 0;
+  config_show_title = 1;
+
+  // A row that was clipped off the end is not written past the last line,
+  // even though its device has a new reading.
+  ps_battery("mouse0", "Device", "Mouse", 65);
+  battery_start();
+  CHECK(fetch_line_count == 2);
+  char clipped[MAX_LINE_LEN];
+  snprintf(clipped, sizeof(clipped), "%s", fetch_lines[1]);
+  ps_battery("mouse0", "Device", "Mouse", 50);
+  fetch_line_count = 1;
+  battery_refresh();
+  CHECK(fetch_line_count == 1);
+  CHECK(strcmp(fetch_lines[1], clipped) == 0);
+
+  ps_remove("BAT0");
+  ps_remove("mouse0");
+  rmdir(ps_root);
+  power_supply_dir = "/sys/class/power_supply";
+}
+#endif
+
 static void test_minimal_logos(void) {
   for (int shape = 0; shape < 3; shape++) {
     logo_rows = shape == 2 ? 3 : 1;
@@ -171,6 +374,9 @@ static void test_solid_edges(void) {
 int main(void) {
   test_info_bounds();
   test_box_without_title();
+#if !(defined(__APPLE__) && !defined(LEGACY_IOKIT))
+  test_battery_rows();
+#endif
   test_minimal_logos();
   test_truncated_utf8();
   test_hostname_termination();
