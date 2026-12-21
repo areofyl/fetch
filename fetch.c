@@ -141,6 +141,22 @@ static int utf8_char_len(unsigned char c) {
   return 1; // invalid, treat as 1
 }
 
+static int printable_utf8_len(const char *p) {
+  unsigned char c = (unsigned char)p[0];
+  if (c < 0x20 || c == 0x7f || (c >= 0x80 && c < 0xc2) || c > 0xf4)
+    return 0;
+  int len = utf8_char_len(c);
+  for (int i = 1; i < len; i++)
+    if (((unsigned char)p[i] & 0xc0) != 0x80)
+      return 0;
+  unsigned char second = (unsigned char)p[1];
+  if ((c == 0xc2 && second < 0xa0) || (c == 0xe0 && second < 0xa0) ||
+      (c == 0xed && second >= 0xa0) || (c == 0xf0 && second < 0x90) ||
+      (c == 0xf4 && second >= 0x90))
+    return 0;
+  return len;
+}
+
 // Skip past an ANSI escape sequence (ESC [ ... letter)
 // Returns number of bytes to skip, or 0 if not an escape
 static int skip_ansi(const char *p) {
@@ -152,6 +168,29 @@ static int skip_ansi(const char *p) {
   if (p[i])
     i++; // skip the final letter
   return i;
+}
+
+// Keep text and SGR colors, not terminal commands or malformed UTF-8.
+static void sanitize_text(char *text) {
+  char *out = text;
+  const char *p = text;
+  while (*p) {
+    int a = skip_ansi(p);
+    int len = a && p[a - 1] == 'm' ? a : printable_utf8_len(p);
+    if (!len) {
+      p++;
+      continue;
+    }
+    memmove(out, p, len);
+    out += len;
+    p += len;
+  }
+  *out = '\0';
+}
+
+static int append_escape_digit(int number, char digit) {
+  int value = digit - '0';
+  return number > (INT_MAX - value) / 10 ? INT_MAX : number * 10 + value;
 }
 
 // Strip a trailing " (...)" documentation hint, e.g. from a config value
@@ -191,14 +230,7 @@ static int visible_width(const char *s) {
 // max_cols < 0 = no limit). Appends a reset if the clip cut a color short.
 static char *emit_clipped(char *p, char *end, const char *s, int max_cols) {
   // first pass: measure visible width to know if we need to clip
-  int total_w = 0;
-  const char *t = s;
-  while (*t) {
-    int a = skip_ansi(t);
-    if (a) { t += a; continue; }
-    t += utf8_char_len((unsigned char)*t);
-    total_w++;
-  }
+  int total_w = visible_width(s);
   int need_clip = (max_cols >= 0 && total_w > max_cols);
   int limit = max_cols;
   if (need_clip && max_cols >= 6)
@@ -290,17 +322,15 @@ static void parse_shading(const char *str) {
   shading_count = 0;
   const char *p = str;
   while (*p && shading_count < MAX_SHADING) {
-    int len = utf8_char_len((unsigned char)*p);
-    if (len > 4)
-      len = 4;
-    // Make sure we don't read past end of string
-    int actual = 0;
-    while (actual < len && p[actual])
-      actual++;
-    memcpy(shading_chars[shading_count], p, actual);
-    shading_chars[shading_count][actual] = '\0';
+    int len = printable_utf8_len(p);
+    if (!len) {
+      p++;
+      continue;
+    }
+    memcpy(shading_chars[shading_count], p, len);
+    shading_chars[shading_count][len] = '\0';
     shading_count++;
-    p += actual;
+    p += len;
   }
   if (shading_count == 0) {
     // Fallback
@@ -387,7 +417,7 @@ static void process_logo_row(int row) {
       int num = 0, has_num = 0;
       while (p[i] && ((p[i] >= '0' && p[i] <= '9') || p[i] == ';')) {
         if (p[i] >= '0' && p[i] <= '9') {
-          num = num * 10 + (p[i] - '0');
+          num = append_escape_digit(num, p[i]);
           has_num = 1;
         } else if (p[i] == ';') {
           if (has_num && ((num >= 30 && num <= 37) || num == 39 ||
@@ -963,13 +993,14 @@ static char custom_label[MAX_CUSTOM][64];
 static char custom_value[MAX_CUSTOM][256];
 static int custom_count = 0;
 static int is_refresh_pass = 0;     // 1 during the animation refresh tick
-static char label_color[16] = "35"; // default magenta
+static char label_color[32] = "35"; // default magenta
 static int config_height = 0;       // 0 = auto (match info lines)
 static float size_scale = 1.0f;
 static float config_speed = 0.0f;
 static int config_speed_set = 0;
 static int config_spin_x = -1;    // -1 = use flag/default
 static int config_spin_y = -1;
+static int config_spin_z = -1;
 static int config_box = 0;        // 0 = off (default), 1 = on
 static int config_show_title = 1;
 static char config_shading[128] = "";
@@ -1033,6 +1064,28 @@ static void config_defaults(void) {
   }
 }
 
+static void set_config_color(const char *key, const char *value, char *out,
+                             size_t size, int escape) {
+  static const char *names[] = {
+      "red", "green", "yellow", "blue", "magenta", "cyan", "white"};
+  static const char *codes[] = {"31", "32", "33", "34", "35", "36", "37"};
+  const char *code = value;
+  for (int i = 0; i < 7; i++)
+    if (strcmp(value, names[i]) == 0) {
+      code = codes[i];
+      break;
+    }
+  int valid = code[0] && strlen(code) < size - (escape ? 5 : 0);
+  for (const char *p = code; valid && *p; p++)
+    if ((*p < '0' || *p > '9') && *p != ';')
+      valid = 0;
+  if (!valid) {
+    fprintf(stderr, "fetch: ignoring invalid %s\n", key);
+    return;
+  }
+  snprintf(out, size, escape ? "\033[1;%sm" : "%s", code);
+}
+
 static void load_config(void) {
   const char *home = getenv("HOME");
   if (!home)
@@ -1054,6 +1107,7 @@ static void load_config(void) {
     while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
                        buf[len - 1] == ' '))
       buf[--len] = '\0';
+    sanitize_text(buf);
     // Skip comments and empty lines
     char *line = buf;
     while (*line == ' ' || *line == '\t')
@@ -1065,23 +1119,7 @@ static void load_config(void) {
     if (strncmp(line, "label_color=", 12) == 0) {
       char *val = line + 12;
       strip_inline_hint(val);
-      // Accept color names or numbers
-      if (strcmp(val, "red") == 0)
-        strcpy(label_color, "31");
-      else if (strcmp(val, "green") == 0)
-        strcpy(label_color, "32");
-      else if (strcmp(val, "yellow") == 0)
-        strcpy(label_color, "33");
-      else if (strcmp(val, "blue") == 0)
-        strcpy(label_color, "34");
-      else if (strcmp(val, "magenta") == 0)
-        strcpy(label_color, "35");
-      else if (strcmp(val, "cyan") == 0)
-        strcpy(label_color, "36");
-      else if (strcmp(val, "white") == 0)
-        strcpy(label_color, "37");
-      else
-        strncpy(label_color, val, sizeof(label_color) - 1);
+      set_config_color("label_color", val, label_color, sizeof(label_color), 0);
       continue;
     }
     if (strncmp(line, "height=", 7) == 0) {
@@ -1108,6 +1146,7 @@ static void load_config(void) {
       strip_inline_hint(val);
       config_spin_x = (strchr(val, 'x') || strchr(val, 'X')) ? 1 : 0;
       config_spin_y = (strchr(val, 'y') || strchr(val, 'Y')) ? 1 : 0;
+      config_spin_z = (strchr(val, 'z') || strchr(val, 'Z')) ? 1 : 0;
       continue;
     }
     if (strncmp(line, "show_title=", 11) == 0) {
@@ -1158,27 +1197,15 @@ static void load_config(void) {
     if (strncmp(line, "logo_outer=", 11) == 0) {
       char *val = line + 11;
       strip_inline_hint(val);
-      if (strcmp(val, "red") == 0) snprintf(config_logo_outer, sizeof(config_logo_outer), "\033[1;31m");
-      else if (strcmp(val, "green") == 0) snprintf(config_logo_outer, sizeof(config_logo_outer), "\033[1;32m");
-      else if (strcmp(val, "yellow") == 0) snprintf(config_logo_outer, sizeof(config_logo_outer), "\033[1;33m");
-      else if (strcmp(val, "blue") == 0) snprintf(config_logo_outer, sizeof(config_logo_outer), "\033[1;34m");
-      else if (strcmp(val, "magenta") == 0) snprintf(config_logo_outer, sizeof(config_logo_outer), "\033[1;35m");
-      else if (strcmp(val, "cyan") == 0) snprintf(config_logo_outer, sizeof(config_logo_outer), "\033[1;36m");
-      else if (strcmp(val, "white") == 0) snprintf(config_logo_outer, sizeof(config_logo_outer), "\033[1;37m");
-      else snprintf(config_logo_outer, sizeof(config_logo_outer), "\033[1;%sm", val);
+      set_config_color("logo_outer", val, config_logo_outer,
+                       sizeof(config_logo_outer), 1);
       continue;
     }
     if (strncmp(line, "logo_inner=", 11) == 0) {
       char *val = line + 11;
       strip_inline_hint(val);
-      if (strcmp(val, "red") == 0) snprintf(config_logo_inner, sizeof(config_logo_inner), "\033[1;31m");
-      else if (strcmp(val, "green") == 0) snprintf(config_logo_inner, sizeof(config_logo_inner), "\033[1;32m");
-      else if (strcmp(val, "yellow") == 0) snprintf(config_logo_inner, sizeof(config_logo_inner), "\033[1;33m");
-      else if (strcmp(val, "blue") == 0) snprintf(config_logo_inner, sizeof(config_logo_inner), "\033[1;34m");
-      else if (strcmp(val, "magenta") == 0) snprintf(config_logo_inner, sizeof(config_logo_inner), "\033[1;35m");
-      else if (strcmp(val, "cyan") == 0) snprintf(config_logo_inner, sizeof(config_logo_inner), "\033[1;36m");
-      else if (strcmp(val, "white") == 0) snprintf(config_logo_inner, sizeof(config_logo_inner), "\033[1;37m");
-      else snprintf(config_logo_inner, sizeof(config_logo_inner), "\033[1;%sm", val);
+      set_config_color("logo_inner", val, config_logo_inner,
+                       sizeof(config_logo_inner), 1);
       continue;
     }
     if (strncmp(line, "light=", 6) == 0) {
@@ -1309,6 +1336,7 @@ static void add_line(const char *line) {
     return;
   strncpy(fetch_lines[fetch_line_count], line, MAX_LINE_LEN - 1);
   fetch_lines[fetch_line_count][MAX_LINE_LEN - 1] = '\0';
+  sanitize_text(fetch_lines[fetch_line_count]);
   fetch_line_count++;
 }
 
@@ -1316,6 +1344,9 @@ static void add_line(const char *line) {
 // If the current field already has a line index, update it in place.
 
 static int box_width = 0; // >0 once box_wrap_lines() has run
+// Added to the field's line on a refresh tick. Always 0 except while
+// gather_battery() refreshes one line per battery row.
+static int refresh_offset = 0;
 
 static void add_info(const char *label, const char *fmt, ...) {
   char val[MAX_LINE_LEN];
@@ -1327,12 +1358,17 @@ static void add_info(const char *label, const char *fmt, ...) {
   char line[MAX_LINE_LEN];
   snprintf(line, sizeof(line), "\033[1;%sm%s\033[0m: %s", label_color, label,
            val);
+  sanitize_text(line);
 
   // Refresh tick: replace the field's line in place. Initial pass: always
   // append a new line (so gathers that emit multiple rows, like multi-GPU,
   // don't overwrite themselves).
   if (is_refresh_pass && current_field >= 0 && field_line[current_field] >= 0) {
-    int idx = field_line[current_field];
+    int idx = field_line[current_field] + refresh_offset;
+    // A row can sit past the last line (clipped when the box was built) or
+    // on the box's bottom border; there is nothing to update then.
+    if (idx >= fetch_line_count - (box_width > 0 ? 1 : 0))
+      return;
     if (box_width > 0) {
       int w = visible_width(line);
       int pad = box_width - w;
@@ -1465,7 +1501,7 @@ static void gather_title(void) {
     if (env)
       strncpy(user, env, sizeof(user) - 1);
   }
-  gethostname(host, sizeof(host));
+  gethostname(host, sizeof(host) - 1);
 
   char line[MAX_LINE_LEN];
   snprintf(line, sizeof(line), "\033[1;%sm%s\033[0m@\033[1;%sm%s\033[0m",
@@ -2528,17 +2564,68 @@ static void gather_cpu(void) {
 // AD106M [GeForce RTX 4070 Max-Q / Mobile] (rev a1)"
 // We prefer the bracket content; otherwise the chunk after "Corporation ".
 #ifndef __APPLE__
+// Read pci.ids instead of running lspci: lspci reads config space, which
+// wakes a runtime-suspended dGPU and can stall startup for ~2s.
+static int pci_ids_lookup(FILE *fp, unsigned ven, unsigned dev, char *line,
+                          int linelen) {
+  char buf[512], vname[256] = "";
+  int in_vendor = 0;
+  while (fgets(buf, sizeof(buf), fp)) {
+    if (buf[0] == '#' || buf[0] == '\n')
+      continue;
+    buf[strcspn(buf, "\r\n")] = '\0';
+    unsigned id;
+    if (buf[0] != '\t') {
+      if (in_vendor || (buf[0] == 'C' && buf[1] == ' '))
+        return 0;
+      if (sscanf(buf, "%x", &id) == 1 && id == ven && strlen(buf) > 6) {
+        in_vendor = 1;
+        snprintf(vname, sizeof(vname), "%s", buf + 6);
+      }
+    } else if (in_vendor && buf[1] != '\t' && strlen(buf) > 7 &&
+               sscanf(buf + 1, "%x", &id) == 1 && id == dev) {
+      snprintf(line, linelen, "00:00.0 VGA compatible controller: %s %s",
+               vname, buf + 7);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int gpu_lookup_pci_ids(const char *pci_id, char *line, int linelen) {
+  static const char *paths[] = {"/usr/share/hwdata/pci.ids",
+                                "/usr/share/misc/pci.ids",
+                                "/usr/share/pci.ids"};
+  unsigned ven, dev;
+  if (sscanf(pci_id, "%x:%x", &ven, &dev) != 2)
+    return 0;
+  for (int i = 0; i < 3; i++) {
+    FILE *fp = fopen(paths[i], "r");
+    if (!fp)
+      continue;
+    int ok = pci_ids_lookup(fp, ven, dev, line, linelen);
+    fclose(fp);
+    return ok;
+  }
+  return 0;
+}
+
 static int gpu_lookup_lspci(const char *pci_id, char *out, int outlen) {
   if (!pci_id || !pci_id[0])
     return 0;
-  char cmd[128];
-  snprintf(cmd, sizeof(cmd), "lspci -d %s 2>/dev/null", pci_id);
-  FILE *fp = popen(cmd, "r");
-  if (!fp)
-    return 0;
-  char line[256];
+  char line[512];
   int ok = 0;
-  if (fgets(line, sizeof(line), fp)) {
+  FILE *fp = NULL;
+  int have = gpu_lookup_pci_ids(pci_id, line, sizeof(line));
+  if (!have) {
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "lspci -d %s 2>/dev/null", pci_id);
+    fp = popen(cmd, "r");
+    if (!fp)
+      return 0;
+    have = fgets(line, sizeof(line), fp) != NULL;
+  }
+  if (have) {
     int l = strlen(line);
     while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
       line[--l] = '\0';
@@ -2601,7 +2688,8 @@ static int gpu_lookup_lspci(const char *pci_id, char *out, int outlen) {
       ok = 1;
     }
   }
-  pclose(fp);
+  if (fp)
+    pclose(fp);
   return ok;
 }
 
@@ -2621,7 +2709,11 @@ static int str_ci_contains(const char *haystack, const char *needle) {
   return 0;
 }
 
-static int amd_name_is_igpu(const char *name) {
+// Better to show no [Integrated]/[Discrete] tag than a wrong one.
+enum gpu_kind { GPU_UNKNOWN = -1, GPU_DISCRETE = 0, GPU_INTEGRATED = 1 };
+
+// Last resort for AMD, when the driver can't be asked: go by the name alone.
+static int amd_name_gpu_kind(const char *name) {
   static const char *codenames[] = {
       "Raphael",     "Phoenix",     "Phoenix2",  "Hawk Point",
       "Renoir",      "Cezanne",     "Rembrandt", "Picasso",
@@ -2630,8 +2722,112 @@ static int amd_name_is_igpu(const char *name) {
       NULL};
   for (int i = 0; codenames[i]; i++)
     if (str_ci_contains(name, codenames[i]))
-      return 1;
-  return 0;
+      return GPU_INTEGRATED;
+
+  if (str_ci_contains(name, "RX ") || str_ci_contains(name, "Pro ") ||
+      str_ci_contains(name, "Instinct"))
+    return GPU_DISCRETE;
+  // "Radeon Graphics" is what AMD calls its integrated GPUs. 
+  if (str_ci_contains(name, "Radeon Graphics"))
+    return GPU_INTEGRATED;
+  const char *r = strstr(name, "Radeon ");
+  if (r) {
+    r += 7;
+    int digits = 0;
+    while (r[digits] >= '0' && r[digits] <= '9')
+      digits++;
+    char suffix = r[digits];
+    char after = suffix ? r[digits + 1] : '\0';
+    if (digits >= 3 && (suffix == 'M' || suffix == 'S') &&
+        (after == '\0' || after == ' ' || after == '/'))
+      return GPU_INTEGRATED;
+  }
+  return GPU_UNKNOWN;
+}
+
+// Minimal copy of struct drm_amdgpu_info from amdgpu_drm.h, enough to ask
+// the kernel for AMDGPU_INFO_DEV_INFO without depending on libdrm.
+struct amdgpu_info_min {
+  uint64_t return_pointer;
+  uint32_t return_size;
+  uint32_t query;
+  uint32_t request_union[4]; // unused for DEV_INFO
+};
+#define AMDGPU_MIN_INFO _IOW('d', 0x40 + 0x05, struct amdgpu_info_min)
+#define AMDGPU_MIN_INFO_DEV_INFO 0x16
+#define AMDGPU_MIN_IDS_FLAGS_OFFSET 136 // offsetof(drm_amdgpu_info_device, ids_flags)
+#define AMDGPU_MIN_IDS_FLAGS_FUSION 0x1 // set on APUs
+
+// AMDGPU_INFO is DRM_AUTH, which a second opener of the card node fails
+// unless it's master. The render node is always allowed, so find that.
+static int find_render_node(const char *card, char *out, size_t outsz) {
+  char path[320];
+  snprintf(path, sizeof(path), "/sys/class/drm/%s/device/drm", card);
+  DIR *d = opendir(path);
+  if (!d)
+    return 0;
+  struct dirent *e;
+  int found = 0;
+  while ((e = readdir(d))) {
+    if (strncmp(e->d_name, "renderD", 7) == 0) {
+      snprintf(out, outsz, "/dev/dri/%s", e->d_name);
+      found = 1;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
+// Returns 1 if the GPU is an APU (integrated), 0 if discrete, -1 if the
+// driver couldn't be asked. want_device_id (from PCI_ID, 0 = skip) is
+// checked against what the kernel reports, so a layout mismatch falls back
+// to the name heuristic instead of returning garbage.
+static int amdgpu_is_apu(const char *card, unsigned want_device_id) {
+  char node[300];
+  if (!find_render_node(card, node, sizeof(node)))
+    return -1;
+  int fd = open(node, O_RDWR | O_CLOEXEC);
+  if (fd < 0)
+    return -1;
+
+  unsigned char info[512];
+  memset(info, 0, sizeof(info));
+  struct amdgpu_info_min req;
+  memset(&req, 0, sizeof(req));
+  req.return_pointer = (uint64_t)(uintptr_t)info;
+  req.return_size = sizeof(info);
+  req.query = AMDGPU_MIN_INFO_DEV_INFO;
+  int ret = ioctl(fd, AMDGPU_MIN_INFO, &req);
+  close(fd);
+  if (ret != 0)
+    return -1;
+
+  uint32_t device_id;
+  memcpy(&device_id, info, sizeof(device_id));
+  if (want_device_id && device_id != want_device_id)
+    return -1;
+
+  uint64_t flags;
+  memcpy(&flags, info + AMDGPU_MIN_IDS_FLAGS_OFFSET, sizeof(flags));
+  return (flags & AMDGPU_MIN_IDS_FLAGS_FUSION) ? 1 : 0;
+}
+
+// The [Integrated]/[Discrete] tag for a GPU, or "" when there is no good
+// basis for one. amd_apu is amdgpu_is_apu()'s answer: 1 or 0 if the driver
+// said, -1 if it couldn't be asked, in which case the AMD name decides.
+static const char *classify_gpu(const char *driver, const char *name, int amd_apu) {
+  int kind = GPU_UNKNOWN;
+  if (!strcmp(driver, "i915") || !strcmp(driver, "xe"))
+    kind = GPU_INTEGRATED; 
+  else if (!strcmp(driver, "nvidia") || !strcmp(driver, "nouveau"))
+    kind = GPU_DISCRETE;
+  else if (!strcmp(driver, "amdgpu"))
+    kind = amd_apu >= 0 ? (amd_apu ? GPU_INTEGRATED : GPU_DISCRETE)
+                        : amd_name_gpu_kind(name);
+  return kind == GPU_INTEGRATED ? "Integrated"
+         : kind == GPU_DISCRETE ? "Discrete"
+                                : "";
 }
 #endif
 
@@ -2751,12 +2947,18 @@ static void gather_gpu(void) {
     }
 
     if (!type[0]) {
-      if (!strcmp(driver, "i915") || !strcmp(driver, "xe"))
-        type = "Integrated";
-      else if (!strcmp(driver, "nvidia") || !strcmp(driver, "nouveau"))
-        type = "Discrete";
-      else if (!strcmp(driver, "amdgpu"))
-        type = amd_name_is_igpu(name) ? "Integrated" : "Discrete";
+      // For AMD the driver is asked first (PCI_ID is "VVVV:DDDD", DDDD is the
+      // device id the kernel should echo back). Whatever it can't say is left
+      // to classify_gpu(), which falls back to the name.
+      int apu = -1;
+      if (!strcmp(driver, "amdgpu")) {
+        unsigned want = 0;
+        const char *colon = strchr(pci_id, ':');
+        if (colon)
+          want = (unsigned)strtoul(colon + 1, NULL, 16);
+        apu = amdgpu_is_apu(ent->d_name, want);
+      }
+      type = classify_gpu(driver, name, apu);
     }
 
     if (!name[0])
@@ -2934,6 +3136,231 @@ static void gather_disk(void) {
     gather_disk_one(extra_disks[i]);
 }
 
+#if !(defined(__APPLE__) && !defined(LEGACY_IOKIT))
+#define MAX_BATTERIES 16
+#define BAT_NAME_SIZE 64
+
+// Where the batteries live. A variable so the tests can point it at a fake tree.
+static const char *power_supply_dir = "/sys/class/power_supply";
+
+struct bat_entry {
+  char name[BAT_NAME_SIZE];
+  int peripheral;
+};
+
+// One row per battery shown, in the order of the initial pass. A row keeps
+// its device and label for the whole run, so a refresh updates the same line
+// for the same device however the other devices come and go.
+static struct {
+  char name[BAT_NAME_SIZE];
+  char label[80];
+} battery_rows[MAX_BATTERIES];
+static int battery_row_count = 0;
+
+static void copy_bat_name(char *dst, const char *src) {
+  snprintf(dst, BAT_NAME_SIZE, "%.*s", BAT_NAME_SIZE - 1, src);
+}
+
+static void battery_path(char *out, size_t size, const char *bat_name,
+                         const char *file) {
+  snprintf(out, size, "%s/%s/%s", power_supply_dir, bat_name, file);
+}
+
+static int read_battery_long(const char *bat_name, const char *file,
+                             long *out) {
+  char path[PATH_MAX];
+  battery_path(path, sizeof(path), bat_name, file);
+  FILE *fp = fopen(path, "r");
+  if (!fp)
+    return 0;
+  int ok = fscanf(fp, "%ld", out) == 1;
+  fclose(fp);
+  return ok;
+}
+
+// "Battery (<model>)", or "Battery (<sysfs name>)" if the device has no
+// model or manufacturer to show.
+static void battery_label(const char *bat_name, char *label, size_t size) {
+  char path[PATH_MAX], model[64] = "";
+  battery_path(path, sizeof(path), bat_name, "model_name");
+  if (!try_read_first_line(path, model, sizeof(model))) {
+    battery_path(path, sizeof(path), bat_name, "manufacturer");
+    try_read_first_line(path, model, sizeof(model));
+  }
+  int len = strlen(model);
+  while (len > 0 && model[len - 1] == ' ')
+    model[--len] = '\0';
+  snprintf(label, size, "Battery (%s)", model[0] ? model : bat_name);
+}
+
+// Prints one line for a single power_supply entry. Returns 1 if there was a
+// reading to show.
+static int gather_one_battery(const char *bat_name) {
+  char path[PATH_MAX];
+  int capacity = -1;
+  char status[32] = "";
+
+  // Prefer energy_now/energy_full for accurate percentage
+  long energy_now = 0, energy_full = 0;
+  read_battery_long(bat_name, "energy_now", &energy_now);
+  read_battery_long(bat_name, "energy_full", &energy_full);
+  if (energy_full > 0)
+    capacity = (int)(energy_now * 100 / energy_full);
+
+  // Fall back to charge_now/charge_full
+  if (capacity < 0) {
+    long charge_now = 0, charge_full = 0;
+    read_battery_long(bat_name, "charge_now", &charge_now);
+    read_battery_long(bat_name, "charge_full", &charge_full);
+    if (charge_full > 0)
+      capacity = (int)(charge_now * 100 / charge_full);
+  }
+
+  // Last resort: capacity file (what peripherals like mice usually expose)
+  if (capacity < 0) {
+    long value;
+    if (read_battery_long(bat_name, "capacity", &value))
+      capacity = (int)value;
+  }
+
+  battery_path(path, sizeof(path), bat_name, "status");
+  try_read_first_line(path, status, sizeof(status));
+
+  // Get time remaining estimate from power_now
+  char time_str[64] = "";
+  if (energy_now > 0) {
+    long power_now = 0;
+    read_battery_long(bat_name, "power_now", &power_now);
+    // power_now is negative when discharging on some systems
+    if (power_now < 0)
+      power_now = -power_now;
+    if (power_now > 0) {
+      int mins_left = (int)((float)energy_now / power_now * 60);
+      int hours = mins_left / 60;
+      int mins = mins_left % 60;
+      if (hours > 0)
+        snprintf(time_str, sizeof(time_str), "%d hour%s, %d min%s remaining",
+                 hours, hours == 1 ? "" : "s", mins, mins == 1 ? "" : "s");
+      else
+        snprintf(time_str, sizeof(time_str), "%d min%s remaining", mins,
+                 mins == 1 ? "" : "s");
+    }
+  }
+
+  if (capacity < 0)
+    return 0;
+
+  char label[80];
+  battery_label(bat_name, label, sizeof(label));
+  const char *color = capacity >= 50 ? "32" : capacity >= 20 ? "93" : "31";
+  if (time_str[0] && status[0])
+    add_info(label, "\033[%sm%d%%\033[0m (%s) [%s]", color, capacity,
+             time_str, status);
+  else if (status[0])
+    add_info(label, "\033[%sm%d%%\033[0m [%s]", color, capacity, status);
+  else
+    add_info(label, "\033[%sm%d%%\033[0m", color, capacity);
+  return 1;
+}
+
+// Lists the batteries under power_supply_dir: internal ones first, then
+// peripherals (mice, keyboards, controllers, ...), each group sorted by name.
+static int list_batteries(struct bat_entry *bats, int max) {
+  DIR *psd = opendir(power_supply_dir);
+  if (!psd)
+    return 0;
+  int n = 0;
+  struct dirent *psent;
+  while ((psent = readdir(psd)) && n < max) {
+    if (psent->d_name[0] == '.' || strlen(psent->d_name) >= sizeof(bats[n].name))
+      continue;
+
+    char path[PATH_MAX], buf[32];
+    battery_path(path, sizeof(path), psent->d_name, "type");
+    if (!try_read_first_line(path, buf, sizeof(buf)) ||
+        strcasecmp(buf, "Battery") != 0)
+      continue; // skips AC adapters, USB-C ports, UPS, ...
+
+    // Needs at least a capacity reading to be worth showing
+    battery_path(path, sizeof(path), psent->d_name, "capacity");
+    if (access(path, R_OK) != 0)
+      continue;
+
+    // scope = "Device" marks a peripheral; "System" or missing means internal
+    battery_path(path, sizeof(path), psent->d_name, "scope");
+    int peripheral = try_read_first_line(path, buf, sizeof(buf)) &&
+                     strcasecmp(buf, "Device") == 0;
+
+    copy_bat_name(bats[n].name, psent->d_name);
+    bats[n].peripheral = peripheral;
+    n++;
+  }
+  closedir(psd);
+
+  // Insertion sort: internal before peripheral, then by name
+  for (int i = 1; i < n; i++) {
+    struct bat_entry key = bats[i];
+    int j = i - 1;
+    while (j >= 0 && (bats[j].peripheral > key.peripheral ||
+                      (bats[j].peripheral == key.peripheral &&
+                       strcmp(bats[j].name, key.name) > 0))) {
+      bats[j + 1] = bats[j];
+      j--;
+    }
+    bats[j + 1] = key;
+  }
+  return n;
+}
+
+// Refresh tick: update every row from the device it was created for.
+//  - A device that is still listed keeps its row, whatever else changed.
+//  - One that is gone gets "Disconnected" on its row. The row stays, since
+//    removing it would shift every line below it.
+//  - A gone device whose model comes back under another sysfs name (e.g.
+//    hidpp_battery_0 -> hidpp_battery_1) takes its old row back.
+//  - A device that wasn't there at startup has no row and is ignored until
+//    fetch is restarted.
+static void refresh_batteries(const struct bat_entry *bats, int n) {
+  int claimed[MAX_BATTERIES] = {0};
+  int match[MAX_BATTERIES];
+
+  for (int r = 0; r < battery_row_count; r++) {
+    match[r] = -1;
+    for (int i = 0; i < n; i++)
+      if (!claimed[i] && strcmp(battery_rows[r].name, bats[i].name) == 0) {
+        match[r] = i;
+        claimed[i] = 1;
+        break;
+      }
+  }
+  for (int r = 0; r < battery_row_count; r++) {
+    if (match[r] >= 0)
+      continue;
+    for (int i = 0; i < n; i++) {
+      char label[80];
+      if (claimed[i])
+        continue;
+      battery_label(bats[i].name, label, sizeof(label));
+      if (strcmp(label, battery_rows[r].label) == 0) {
+        match[r] = i;
+        claimed[i] = 1;
+        copy_bat_name(battery_rows[r].name, bats[i].name);
+        break;
+      }
+    }
+  }
+
+  for (int r = 0; r < battery_row_count; r++) {
+    refresh_offset = r;
+    if (match[r] < 0)
+      add_info(battery_rows[r].label, "\033[90mDisconnected\033[0m");
+    else if (!gather_one_battery(bats[match[r]].name))
+      add_info(battery_rows[r].label, "\033[90mUnavailable\033[0m");
+  }
+  refresh_offset = 0;
+}
+#endif
+
 static void gather_battery(void) {
 #if defined(__APPLE__) && !defined(LEGACY_IOKIT)
   CFTypeRef info = IOPSCopyPowerSourcesInfo();
@@ -2983,164 +3410,32 @@ static void gather_battery(void) {
   else
     add_info("Battery", "\033[%sm%d%%\033[0m", color, capacity);
 #else
-  // Find first battery in /sys/class/power_supply
-  char bat_name[64] = "";
-  DIR *psd = opendir("/sys/class/power_supply");
-  if (!psd)
+  struct bat_entry bats[MAX_BATTERIES];
+  int n = list_batteries(bats, MAX_BATTERIES);
+
+  if (is_refresh_pass) {
+    refresh_batteries(bats, n);
     return;
-  struct dirent *psent;
-  while ((psent = readdir(psd))) {
-    if (psent->d_name[0] == '.')
+  }
+
+  // Initial pass: one row per battery that has something to show.
+  battery_row_count = 0;
+  int first_line = fetch_line_count;
+  for (int i = 0; i < n; i++) {
+    int before = fetch_line_count;
+    gather_one_battery(bats[i].name);
+    if (fetch_line_count == before)
       continue;
-    char path[256];
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity",
-             psent->d_name);
-    FILE *test = fopen(path, "r");
-    if (test) {
-      fclose(test);
-      strncpy(bat_name, psent->d_name, sizeof(bat_name) - 1);
-      break;
-    }
-  }
-  closedir(psd);
-  if (!bat_name[0])
-    return;
-
-  char path[256];
-  FILE *fp;
-  int capacity = -1;
-  char status[32] = "";
-
-  // Prefer energy_now/energy_full for accurate percentage
-  long energy_now = 0, energy_full = 0;
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/energy_now",
-           bat_name);
-  fp = fopen(path, "r");
-  if (fp) {
-    if (fscanf(fp, "%ld", &energy_now) != 1)
-      energy_now = 0;
-    fclose(fp);
-  }
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/energy_full",
-           bat_name);
-  fp = fopen(path, "r");
-  if (fp) {
-    if (fscanf(fp, "%ld", &energy_full) != 1)
-      energy_full = 0;
-    fclose(fp);
-  }
-  if (energy_full > 0)
-    capacity = (int)(energy_now * 100 / energy_full);
-
-  // Fall back to charge_now/charge_full
-  if (capacity < 0) {
-    long charge_now = 0, charge_full = 0;
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/charge_now",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%ld", &charge_now) != 1)
-        charge_now = 0;
-      fclose(fp);
-    }
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/charge_full",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%ld", &charge_full) != 1)
-        charge_full = 0;
-      fclose(fp);
-    }
-    if (charge_full > 0)
-      capacity = (int)(charge_now * 100 / charge_full);
+    copy_bat_name(battery_rows[battery_row_count].name, bats[i].name);
+    battery_label(bats[i].name, battery_rows[battery_row_count].label,
+                  sizeof(battery_rows[0].label));
+    battery_row_count++;
   }
 
-  // Last resort: capacity file
-  if (capacity < 0) {
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%d", &capacity) != 1)
-        capacity = -1;
-      fclose(fp);
-    }
-  }
-
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/status", bat_name);
-  fp = fopen(path, "r");
-  if (fp) {
-    if (fgets(status, sizeof(status), fp)) {
-      int len = strlen(status);
-      while (len > 0 && (status[len - 1] == '\n' || status[len - 1] == '\r'))
-        status[--len] = '\0';
-    }
-    fclose(fp);
-  }
-
-  // Get time remaining estimate from power_now
-  char time_str[64] = "";
-  if (energy_now > 0) {
-    long power_now = 0;
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/power_now",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%ld", &power_now) != 1)
-        power_now = 0;
-      fclose(fp);
-    }
-    // power_now is negative when discharging on some systems
-    if (power_now < 0)
-      power_now = -power_now;
-    if (power_now > 0) {
-      int mins_left = (int)((float)energy_now / power_now * 60);
-      int hours = mins_left / 60;
-      int mins = mins_left % 60;
-      if (hours > 0)
-        snprintf(time_str, sizeof(time_str), "%d hour%s, %d min%s remaining",
-                 hours, hours == 1 ? "" : "s", mins, mins == 1 ? "" : "s");
-      else
-        snprintf(time_str, sizeof(time_str), "%d min%s remaining", mins,
-                 mins == 1 ? "" : "s");
-    }
-  }
-
-  char model[64] = "";
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/model_name",
-           bat_name);
-  fp = fopen(path, "r");
-  if (!fp) {
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/manufacturer",
-             bat_name);
-    fp = fopen(path, "r");
-  }
-  if (fp) {
-    if (fgets(model, sizeof(model), fp)) {
-      int len = strlen(model);
-      while (len > 0 && (model[len - 1] == '\n' || model[len - 1] == '\r' ||
-                         model[len - 1] == ' '))
-        model[--len] = '\0';
-    }
-    fclose(fp);
-  }
-
-  char label[80];
-  if (model[0])
-    snprintf(label, sizeof(label), "Battery (%s)", model);
-  else
-    snprintf(label, sizeof(label), "Battery");
-
-  if (capacity >= 0) {
-    const char *color = capacity >= 50 ? "32" : capacity >= 20 ? "93" : "31";
-    if (time_str[0] && status[0])
-      add_info(label, "\033[%sm%d%%\033[0m (%s) [%s]", color, capacity,
-               time_str, status);
-    else if (status[0])
-      add_info(label, "\033[%sm%d%%\033[0m [%s]", color, capacity, status);
-    else
-      add_info(label, "\033[%sm%d%%\033[0m", color, capacity);
-  }
+  // add_info() points the field at the last line it emitted; point it at
+  // the first instead so the refresh can walk the rows from there.
+  if (current_field == F_BATTERY && battery_row_count > 0)
+    field_line[F_BATTERY] = first_line;
 #endif
 }
 
@@ -4144,11 +4439,13 @@ static void get_alignment_padding(int* vertical, int* horizontal) {
 int main(int argc, char **argv) {
   char distro[64] = "";
   const char *logo_name = NULL;
-  int rotate_x = 1, rotate_y = 1;
+  int rotate_x = 1, rotate_y = 1, rotate_z = 0;
   float speed = 1.0f;
   int show_info = 1;
   int use_color = 1;
   int max_frames = 0;
+  int benchmark = 0, frames_set = 0;
+  float duration = 0.0f;
   const char *shading = NULL;
   const char *shading_mode = NULL;
   int box_flag = 0;
@@ -4172,6 +4469,7 @@ int main(int argc, char **argv) {
           "all\n"
           "  --rotate-x                Lock rotation to X axis only\n"
           "  --rotate-y                Lock rotation to Y axis only\n"
+          "  --rotate-z                Lock rotation to Z axis only\n"
           "  -s, --speed <float>       Speed multiplier (default 1.0)\n"
           "  --size <float>            Scale the logo (e.g. 2.0 for double "
           "size)\n"
@@ -4179,8 +4477,12 @@ int main(int argc, char **argv) {
           "  --height <n>              Override render height in rows\n"
           "  --no-info                 Just the logo, no system info\n"
           "  --no-color                Disable logo coloring\n"
-          "  --frames <n>              Stop after n frames (default 2000)\n"
-          "exit)\n"
+          "  --frames <n>              Stop after n frames (0 = unlimited, default)\n"
+          "  --duration <seconds>      Stop after 0.001 to 86400 seconds of rendering\n"
+          "                            With --frames, the first limit reached wins\n"
+          "  --benchmark               Measure rendering without output or sleep\n"
+          "                            Built-in logo, 120x40 terminal, no config\n"
+          "                            Defaults to 1000 frames unless duration is set\n"
           "  --shading-mode <mode>     ascii (.,-~:;=!*#$@, the default), or "
           "opt into\n"
           "                            sub-cell blocks: sextants (2x3) or "
@@ -4189,6 +4491,8 @@ int main(int argc, char **argv) {
           "  --box                     Draw a border box around the info block\n"
           "  -V, --version             Show version\n"
           "  -h, --help                Show this help\n\n"
+          "Press any key or Ctrl-C to exit. Drag the logo to rotate it.\n"
+          "CLI flags override config settings.\n\n"
           "Config: ~/.config/fetch/config\n"
           "  List field names to show (in order), one per line.\n"
           "  Comment out or remove fields to hide them.\n"
@@ -4207,6 +4511,8 @@ int main(int argc, char **argv) {
           "    label_color=<color>      Label color (red, green, yellow, "
           "blue,\n"
           "                             magenta, cyan, white, or ANSI number)\n"
+          "    logo_outer=<color>       Extruded side color (same color format)\n"
+          "    logo_inner=<color>       Front/back face color (same color format)\n"
           "    separator=<char>         Title separator character\n"
           "    show_title=<0/1>         Show user@host and underline (default 1)\n"
           "    shading_mode=<mode>      ascii (default), blocks or sextants\n"
@@ -4215,10 +4521,14 @@ int main(int argc, char **argv) {
           "top,\n"
           "                             left, right, front, bottom-left, "
           "bottom-right)\n"
-          "    spin=<axes>              Rotation axes (x, y, or xy)\n"
+          "    spin=<axes>              Rotation axes (x, y, z, xy, xz, yz, or xyz)\n"
           "    speed=<float>            Rotation speed\n"
           "    size=<float>             Logo scale\n"
-          "    height=<n>               Render height in rows\n\n"
+          "    depth=<float>            Extrusion depth (0.1 to 10; auto if unset)\n"
+          "    solid_edges=<0/1>        Side walls on outline cells (default 0)\n"
+          "    height=<n>               Render height in rows\n"
+          "    v_alignment=<position>   top (default), center, or bottom\n"
+          "    h_alignment=<position>   left (default), center, or right\n"
           "    box=<0/1>                Draw a border box around the info block\n\n"
           "Logo: ~/.config/fetch/logo.txt\n"
           "  Custom ASCII/Unicode logo. Add '# distro: <name>' as the\n"
@@ -4238,10 +4548,17 @@ int main(int argc, char **argv) {
       rotation_set = 1;
       rotate_x = 1;
       rotate_y = 0;
+      rotate_z = 0;
     } else if (strcmp(argv[i], "--rotate-y") == 0) {
       rotation_set = 1;
       rotate_x = 0;
       rotate_y = 1;
+      rotate_z = 0;
+    } else if (strcmp(argv[i], "--rotate-z") == 0) {
+      rotation_set = 1;
+      rotate_x = 0;
+      rotate_y = 0;
+      rotate_z = 1;
     } else if (strcmp(argv[i], "--speed") == 0 || strcmp(argv[i], "-s") == 0) {
       if (i + 1 >= argc) {
         fprintf(stderr, "fetch: option '%s' requires an argument\n", argv[i]);
@@ -4255,6 +4572,16 @@ int main(int argc, char **argv) {
       show_info = 0;
     } else if (strcmp(argv[i], "--no-color") == 0) {
       use_color = 0;
+    } else if (strcmp(argv[i], "--benchmark") == 0) {
+      benchmark = 1;
+    } else if (strcmp(argv[i], "--duration") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "fetch: option '%s' requires an argument\n", argv[i]);
+        return 1;
+      }
+      const char *option = argv[i];
+      if (!parse_number(option, argv[++i], 0.001f, 86400.0f, &duration))
+        return 1;
     } else if (strcmp(argv[i], "--frames") == 0) {
       if (i + 1 >= argc) {
         fprintf(stderr, "fetch: option '%s' requires an argument\n", argv[i]);
@@ -4263,6 +4590,7 @@ int main(int argc, char **argv) {
       const char *option = argv[i];
       if (!parse_integer(option, argv[++i], 0, INT_MAX, &max_frames))
         return 1;
+      frames_set = 1;
     } else if (strcmp(argv[i], "--shading-chars") == 0) {
       if (i + 1 >= argc) {
         fprintf(stderr, "fetch: option '%s' requires an argument\n", argv[i]);
@@ -4311,14 +4639,28 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (benchmark) {
+    if (frames_set && max_frames == 0 && duration == 0) {
+      fprintf(stderr, "fetch: --benchmark requires a positive frame count\n");
+      return 1;
+    }
+    if (!frames_set && duration == 0) max_frames = 1000;
+    show_info = 0;
+  }
+
   int cli_height = config_height;
   float cli_size = size_scale, cli_depth = config_depth;
   config_defaults();
-  load_config();
+  if (!benchmark) load_config();
   if (height_set) config_height = cli_height;
   if (size_set) size_scale = cli_size;
   if (depth_set) config_depth = cli_depth;
-  get_term_size(&term_rows, &term_cols);
+  if (benchmark) {
+    term_rows = 40;
+    term_cols = 120;
+  } else {
+    get_term_size(&term_rows, &term_cols);
+  }
 
   // Shading: CLI flags, then config, then the ascii default
   if (!shading && config_shading[0])
@@ -4335,6 +4677,7 @@ int main(int argc, char **argv) {
   if (config_spin_x >= 0 && !rotation_set) {
     rotate_x = config_spin_x;
     rotate_y = config_spin_y;
+    rotate_z = config_spin_z;
   }
   if (box_flag)
     config_box = 1;
@@ -4343,6 +4686,9 @@ int main(int argc, char **argv) {
     if (!load_logo_fastfetch(logo_name))
       load_default_logo();
     strncpy(distro, logo_name, sizeof(distro) - 1);
+  } else if (benchmark) {
+    load_default_logo();
+    strcpy(distro, "gentoo");
   } else {
     // Try logo.txt first
     int has_custom_logo = load_logo_file();
@@ -4450,6 +4796,7 @@ int main(int argc, char **argv) {
 
   float A = 0.0f;
   float B = 0.0f;
+  float C = 0.0f;
   float K1 = 37.0f * logo_height / 36.0f * size_scale;
   const float K2 = 5.5f;
 
@@ -4471,10 +4818,12 @@ int main(int argc, char **argv) {
   const float hl0 = sqrtf(hx0 * hx0 + hy0 * hy0 + hz0 * hz0);
   const float hlx = hx0 / hl0, hly = hy0 / hl0, hlz = hz0 / hl0;
 
-  signal(SIGINT, handle_signal);
-  signal(SIGTERM, handle_signal);
-  signal(SIGWINCH, handle_winch);
-  atexit(cleanup);
+  if (!benchmark) {
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+    signal(SIGWINCH, handle_winch);
+    atexit(cleanup);
+  }
 
   int fetch_start = show_info ? 1 : 0;
   // Tighten render_height to fit the face-on logo + info,
@@ -4487,7 +4836,7 @@ int main(int argc, char **argv) {
       render_height = needed;
   }
 
-  if (tcgetattr(STDIN_FILENO, &orig_termios) == 0) {
+  if (!benchmark && tcgetattr(STDIN_FILENO, &orig_termios) == 0) {
     termios_saved = 1;
     struct termios raw = orig_termios;
     raw.c_lflag &= ~(ICANON | ECHO);
@@ -4496,20 +4845,44 @@ int main(int argc, char **argv) {
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
   }
 
-  printf("\033[?25l\033[?1002h\033[?1006h\033[2J");
-  fflush(stdout);
+  if (!benchmark) {
+    printf("\033[?25l\033[?1002h\033[?1006h\033[2J");
+    fflush(stdout);
+  }
 
   int mouse_dragging = 0;
   int mouse_last_x = 0, mouse_last_y = 0;
   float drag_vx = 0.0f, drag_vy = 0.0f;
 
-  for (int frame = 0; max_frames == 0 || frame < max_frames; frame++) {
+  struct timespec benchmark_start, benchmark_end;
+  unsigned long long rendered_frames = 0;
+  unsigned long long rendered_bytes = 0;
+  const char *last_frame = NULL;
+  size_t last_frame_size = 0;
+  if ((benchmark || duration > 0) &&
+      clock_gettime(CLOCK_MONOTONIC, &benchmark_start) != 0) {
+    perror("fetch: render clock");
+    return 1;
+  }
+
+  for (unsigned long long frame = 0;
+       max_frames == 0 || frame < (unsigned long long)max_frames; frame++) {
+    if (duration > 0) {
+      struct timespec now;
+      if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        perror("fetch: render clock");
+        return 1;
+      }
+      double elapsed = (double)(now.tv_sec - benchmark_start.tv_sec) +
+                       (now.tv_nsec - benchmark_start.tv_nsec) / 1e9;
+      if (elapsed >= duration) break;
+    }
     // Read input: mouse events control rotation, any other key exits.
     // Peek one byte first — only consume input if it's an escape (mouse).
     // Non-escape bytes stay in the buffer so the shell gets the keypress.
     int should_break = 0;
     struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
-    while (poll(&pfd, 1, 0) > 0) {
+    while (!benchmark && poll(&pfd, 1, 0) > 0) {
       static char ibuf[128];
       static int ibuf_len = 0;
 
@@ -4537,7 +4910,8 @@ int main(int argc, char **argv) {
         }
       } else {
         int n = read(STDIN_FILENO, ibuf + ibuf_len, sizeof(ibuf) - ibuf_len);
-        if (n > 0) ibuf_len += n;
+        if (n <= 0) { should_break = 1; break; }
+        ibuf_len += n;
       }
 
       int i = 0;
@@ -4548,15 +4922,15 @@ int main(int argc, char **argv) {
             int j = i + 3;
             int btn = 0, mx = 0, my = 0;
             while (j < ibuf_len && ibuf[j] >= '0' && ibuf[j] <= '9')
-              btn = btn * 10 + (ibuf[j++] - '0');
+              btn = append_escape_digit(btn, ibuf[j++]);
             if (j >= ibuf_len) break;
             if (ibuf[j] == ';') j++;
             while (j < ibuf_len && ibuf[j] >= '0' && ibuf[j] <= '9')
-              mx = mx * 10 + (ibuf[j++] - '0');
+              mx = append_escape_digit(mx, ibuf[j++]);
             if (j >= ibuf_len) break;
             if (ibuf[j] == ';') j++;
             while (j < ibuf_len && ibuf[j] >= '0' && ibuf[j] <= '9')
-              my = my * 10 + (ibuf[j++] - '0');
+              my = append_escape_digit(my, ibuf[j++]);
             if (j >= ibuf_len) break;
             char trail = ibuf[j++];
             if (trail != 'M' && trail != 'm') { i = j; continue; }
@@ -4596,6 +4970,8 @@ int main(int argc, char **argv) {
       } else if (i >= ibuf_len) {
         ibuf_len = 0;
       }
+      if (ibuf_len == (int)sizeof(ibuf))
+        should_break = 1;
       if (should_break) break;
     }
     if (should_break) break;
@@ -4608,7 +4984,7 @@ int main(int argc, char **argv) {
       apply_layout(show_info);
       if (render_height != old_h || anim_width != old_w ||
           layout_stacked != old_stacked || info_clip_cols != old_clip) {
-        K1 = 37.0f * logo_height / 36.0f;
+        K1 = 37.0f * logo_height / 36.0f * size_scale;
         printf("\033[2J");
         fflush(stdout);
       }
@@ -4647,10 +5023,12 @@ int main(int argc, char **argv) {
       } else {
         A += rotate_x ? 0.04f * speed : 0.0f;
         B += rotate_y ? 0.06f * speed : 0.0f;
+        C += rotate_z ? 0.05f * speed : 0.0f;
       }
     }
     float cA = cosf(A), sA = sinf(A);
     float cB = cosf(B), sB = sinf(B);
+    float cC = cosf(C), sC = sinf(C);
 
     const float lx = light_x, ly = light_y, lz = light_z;
     const float y_center = (!layout_stacked && show_info)
@@ -4670,29 +5048,33 @@ int main(int argc, char **argv) {
       float x2 = px * cB + z1 * sB;
       float z2 = -px * sB + z1 * cB;
       float y2 = y1;
+      float x3 = x2 * cC - y2 * sC;
+      float y3 = x2 * sC + y2 * cC; 
 
       float ny1 = ny * cA - nz * sA;
       float nz1 = ny * sA + nz * cA;
       float nx2 = nx * cB + nz1 * sB;
       float nz2 = -nx * sB + nz1 * cB;
       float ny2 = ny1;
+      float nx3 = nx2 * cC - ny2 * sC;
+      float ny3 = nx2 * sC + ny2 * cC;
 
       float zc = z2 + K2;
       if (zc < 0.1f)
         continue;
       float ooz = 1.0f / zc;
-      int xs = (int)((half_aw + k1x2 * x2 * ooz) * sub_cols);
-      int ys = (int)((y_center - K1 * y2 * ooz) * sub_rows);
+      int xs = (int)((half_aw + k1x2 * x3 * ooz) * sub_cols);
+      int ys = (int)((y_center - K1 * y3 * ooz) * sub_rows);
       if (xs < 0 || xs >= aw * sub_cols || ys < 0 ||
           ys >= render_height * sub_rows)
         continue;
 
       if (ooz > zbuf[ys][xs]) {
-        float diff = nx2 * lx + ny2 * ly + nz2 * lz;
+        float diff = nx3 * lx + ny3 * ly + nz2 * lz;
         if (diff < 0)
           diff = 0;
 
-        float spec_dot = nx2 * hlx + ny2 * hly + nz2 * hlz;
+        float spec_dot = nx3 * hlx + ny3 * hly + nz2 * hlz;
         if (spec_dot < 0)
           spec_dot = 0;
         float spec = spec_dot * spec_dot;
@@ -4723,7 +5105,8 @@ int main(int argc, char **argv) {
       out_cap = out_buf ? need : 0;
     }
     if (!out_buf) {
-      printf("\033[?25h");
+      if (!benchmark) printf("\033[?25h");
+      fprintf(stderr, "fetch: couldn't allocate frame buffer\n");
       return 1;
     }
     char *p = out_buf;
@@ -4823,9 +5206,51 @@ int main(int argc, char **argv) {
         *p++ = '\n';
       }
     }
-    if (write(STDOUT_FILENO, out_buf, p - out_buf) < 0)
-      break;
-    usleep(50000);
+    if (benchmark) {
+      last_frame = out_buf;
+      last_frame_size = (size_t)(p - out_buf);
+      rendered_bytes += last_frame_size;
+      rendered_frames++;
+    } else {
+      if (write(STDOUT_FILENO, out_buf, p - out_buf) < 0)
+        break;
+      rendered_frames++;
+      if (max_frames > 0 && rendered_frames >= (unsigned long long)max_frames)
+        break;
+      unsigned int delay = 50000;
+      if (duration > 0) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+          perror("fetch: render clock");
+          return 1;
+        }
+        double remaining = duration - ((double)(now.tv_sec - benchmark_start.tv_sec) +
+                           (now.tv_nsec - benchmark_start.tv_nsec) / 1e9);
+        if (remaining <= 0) break;
+        if (remaining < 0.05) delay = (unsigned int)(remaining * 1e6);
+      }
+      usleep(delay);
+    }
+  }
+
+  if (benchmark) {
+    if (clock_gettime(CLOCK_MONOTONIC, &benchmark_end) != 0) {
+      perror("fetch: benchmark clock");
+      return 1;
+    }
+    double elapsed = (double)(benchmark_end.tv_sec - benchmark_start.tv_sec) +
+                     (benchmark_end.tv_nsec - benchmark_start.tv_nsec) / 1e9;
+    // Consume the final frame outside the timed loop for output comparisons.
+    uint32_t checksum = 2166136261u;
+    for (size_t i = 0; i < last_frame_size; i++)
+      checksum = (checksum ^ (unsigned char)last_frame[i]) * 16777619u;
+    printf("Rendered %llu frames in %.6f seconds\n", rendered_frames, elapsed);
+    printf("%.2f FPS, %.6f ms/frame\n",
+           elapsed > 0 ? rendered_frames / elapsed : 0,
+           rendered_frames > 0 ? elapsed * 1000 / rendered_frames : 0);
+    printf("Canvas: %dx%d, points: %d, bytes: %llu, final-frame checksum: %08x\n",
+           anim_width, render_height, POINT_COUNT, rendered_bytes, checksum);
+    return 0;
   }
 
   printf("\033[?25h");

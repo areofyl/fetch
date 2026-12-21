@@ -2,7 +2,7 @@
 %global commit 9c8bb96bf47460b7c73c9e3423f8d073a67222d3
 
 Name:           fetch
-Version:        2.3.0
+Version:        3.0.0
 Release:        1.%(date +%%Y%%m%%d)%{?dist}
 Summary:        Animated 3D fetch tool for your terminal
 
@@ -35,6 +35,9 @@ config — no external dependencies required.
 %{_bindir}/fetch
 
 %changelog
+* Sun Dec 20 2026 areofyl <areofyl@users.noreply.github.com> - 3.0.0-1
+- Update to 3.0.0
+
 * Fri Aug 21 2026 Youssef Tarek <amazingritro66@gmail.com> - 2.3.0-1
 - Update to 2.3.0
 
