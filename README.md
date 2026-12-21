@@ -209,7 +209,7 @@ not required:
 - **Theme/Icons/Font** - `~/.config/gtk-3.0/settings.ini`, `~/.gtkrc-2.0`, and Qt (`qt6ct`/`qt5ct`, `~/.config/kdeglobals`) on Linux, `defaults read` (macOS)
 - **Cursor** - `~/.config/gtk-3.0/settings.ini` (Linux only)
 - **CPU** - `/proc/cpuinfo`, device-tree (Apple Silicon), or `sysctl` (macOS)
-- **GPU** - DRM + `pci.ids`, falling back to `lspci` for full names (Linux), `system_profiler` (macOS)
+- **GPU** - Linux lists GPUs using DRM and `pci.ids`, falling back to `lspci` for names. Memory comes from sysfs (AMD VRAM and GTT) and `nvidia-smi`, which also finds headless NVIDIA cards. On macOS, `system_profiler` lists GPUs and reports VRAM where available.
 - **Memory/Swap** - `/proc/meminfo` (Linux), `vm_stat` (macOS)
 - **Disk** - `statvfs()` + `/proc/mounts` (Linux), `getmntinfo` (macOS) – supports multiple mount points via config
 - **Battery** - `energy_now/energy_full` plus `model_name` (Linux), IOKit (macOS)
@@ -220,7 +220,7 @@ On Linux, all detected batteries are shown, with internal batteries first.
 Disconnected devices keep their row and show `Disconnected`. Devices connected
 after startup won't get a new row until you restart fetch.
 
-Stats like memory, battery, and uptime update in real-time while the logo spins.
+Stats like memory, swap, battery, uptime, and per-GPU memory usage update in real-time while the logo spins.
 
 ## Config
 

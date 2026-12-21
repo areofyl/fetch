@@ -1344,8 +1344,7 @@ static void add_line(const char *line) {
 // If the current field already has a line index, update it in place.
 
 static int box_width = 0; // >0 once box_wrap_lines() has run
-// Added to the field's line on a refresh tick. Always 0 except while
-// gather_battery() refreshes one line per battery row.
+// Row within a multi-line field during battery and GPU refreshes.
 static int refresh_offset = 0;
 
 static void add_info(const char *label, const char *fmt, ...) {
@@ -2831,35 +2830,341 @@ static const char *classify_gpu(const char *driver, const char *name, int amd_ap
 }
 #endif
 
-static void gather_gpu(void) {
-#ifdef __APPLE__
-  FILE *fp = popen("system_profiler SPDisplaysDataType 2>/dev/null", "r");
-  if (!fp) return;
-  char buf[512];
-  char gpu[128] = "";
-  while (fgets(buf, sizeof(buf), fp)) {
-    char *p = strstr(buf, "Chipset Model:");
-    if (!p) p = strstr(buf, "Chip:");
-    if (p) {
-      p = strchr(p, ':');
-      if (p) {
-        p++;
-        while (*p == ' ') p++;
-        int len = strlen(p);
-        while (len > 0 && (p[len-1]=='\n'||p[len-1]=='\r')) p[--len]='\0';
-        if (len > 0 && len < (int)sizeof(gpu)) { memcpy(gpu, p, len+1); break; }
-      }
+// --- GPU table ---
+// Cards are collected into a table before anything is printed, because no
+// single source sees them all. On Linux, NVIDIA's compute-only boards
+// (nvidia_drm unloaded, no monitor attached) have no cardN node at all and
+// only show up through nvidia-smi; the table lets those boards merge with —
+// or stand beside — whatever DRM found. On macOS a single
+// system_profiler run carries every card.
+
+#define MAX_GPUS 8
+
+struct gpu_info {
+  char name[160];
+  char type[16];
+  char bus[24];     // PCI slot, domains left as the source spells them
+  char dev_dir[64]; // sysfs device dir, so usage can be re-read on refresh
+  // Sizes in MiB, 0 when the source does not report that pool. GTT is the
+  // aperture onto system RAM - on an APU that is what gets allocated from.
+  unsigned long long vram, vram_used, gtt, gtt_used;
+  enum { GPU_STATIC, GPU_SYSFS, GPU_NVIDIA } usage_source;
+  int have_vram_used, have_gtt_used;
+};
+
+
+static struct gpu_info gpus[MAX_GPUS];
+static int gpu_count;
+
+static int gpu_add(const char *name, const char *type, const char *bus) {
+  if (gpu_count >= MAX_GPUS)
+    return -1;
+  struct gpu_info *g = &gpus[gpu_count];
+  memset(g, 0, sizeof(*g));
+  snprintf(g->name, sizeof(g->name), "%s", name);
+  snprintf(g->type, sizeof(g->type), "%s", type ? type : "");
+  snprintf(g->bus, sizeof(g->bus), "%s", bus ? bus : "");
+  return gpu_count++;
+}
+
+static char *strip_ws(char *s) {
+  while (*s == ' ' || *s == '\t')
+    s++;
+  size_t l = strlen(s);
+  while (l > 0 && (s[l - 1] == '\n' || s[l - 1] == '\r' || s[l - 1] == ' ' ||
+                   s[l - 1] == '\t'))
+    s[--l] = '\0';
+  return s;
+}
+
+static void format_mib(unsigned long long mib, char *out, size_t outsz) {
+  if (mib >= 1024)
+    snprintf(out, outsz, "%.1f GiB", mib / 1024.0);
+  else
+    snprintf(out, outsz, "%llu MiB", mib);
+}
+
+// What goes inside the parentheses: used/total per pool once a usage figure
+// is known, bare totals otherwise. Both pools get labelled, one pool not.
+static void gpu_cap(const struct gpu_info *g, char *out, size_t outsz) {
+  char vram[64] = "", gtt[64] = "";
+  const struct {
+    unsigned long long total, used;
+    int have_used;
+    char *dst;
+    size_t dstsz;
+  } pools[] = {{g->vram, g->vram_used, g->have_vram_used, vram, sizeof(vram)},
+               {g->gtt, g->gtt_used, g->have_gtt_used, gtt, sizeof(gtt)}};
+
+  for (int p = 0; p < 2; p++) {
+    if (!pools[p].total)
+      continue;
+    char total[24];
+    format_mib(pools[p].total, total, sizeof(total));
+    if (pools[p].have_used) {
+      char used[24];
+      format_mib(pools[p].used, used, sizeof(used));
+      snprintf(pools[p].dst, pools[p].dstsz, "%s/%s", used, total);
+    } else {
+      snprintf(pools[p].dst, pools[p].dstsz, "%s", total);
     }
   }
-  pclose(fp);
-  if (gpu[0])
-    add_info("GPU", "%s", gpu);
-#else
-  DIR *d = opendir("/sys/class/drm");
-  if (!d)
+
+  if (vram[0] && gtt[0])
+    snprintf(out, outsz, "VRAM %s, GTT %s", vram, gtt);
+  else if (vram[0])
+    snprintf(out, outsz, "%s", vram);
+  else if (gtt[0])
+    snprintf(out, outsz, "GTT %s", gtt);
+  else
+    out[0] = '\0';
+}
+
+// Print one GPU row: appended on the initial pass, rewritten in place on a
+// refresh tick (the rows are consecutive, so the offset from the field's
+// first row identifies this one).
+static void gpu_report(int i) {
+  const struct gpu_info *g = &gpus[i];
+  char cap[160], msg[MAX_LINE_LEN];
+  gpu_cap(g, cap, sizeof(cap));
+
+  if (cap[0] && g->type[0])
+    snprintf(msg, sizeof(msg), "%s [%s] (%s)", g->name, g->type, cap);
+  else if (cap[0])
+    snprintf(msg, sizeof(msg), "%s (%s)", g->name, cap);
+  else if (g->type[0])
+    snprintf(msg, sizeof(msg), "%s [%s]", g->name, g->type);
+  else
+    snprintf(msg, sizeof(msg), "%s", g->name);
+
+  refresh_offset = i;
+  add_info("GPU", "%s", msg);
+  refresh_offset = 0;
+}
+
+#ifndef __APPLE__
+// nvidia-smi pads the PCI domain to eight digits, sysfs to four.
+static const char *busid_normalized(const char *bus) {
+  while (bus[0] == '0' && isxdigit((unsigned char)bus[1]))
+    bus++;
+  return bus;
+}
+
+// PCI bus ids are hex, but sysfs and nvidia-smi don't agree on case.
+static int str_ieq(const char *a, const char *b) {
+  while (*a && *b) {
+    if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+      return 0;
+    a++;
+    b++;
+  }
+  return *a == *b;
+}
+
+static struct gpu_info *gpu_find(const char *bus) {
+  bus = busid_normalized(bus);
+  if (!bus[0])
+    return NULL;
+  for (int i = 0; i < gpu_count; i++)
+    if (gpus[i].bus[0] && str_ieq(busid_normalized(gpus[i].bus), bus))
+      return &gpus[i];
+  return NULL;
+}
+
+static int gpu_parse_size(char *text, unsigned long long *out) {
+  char *start = strip_ws(text), *end;
+  if (!isdigit((unsigned char)*start))
+    return 0;
+  errno = 0;
+  unsigned long long value = strtoull(start, &end, 10);
+  if (errno || *end)
+    return 0;
+  *out = value;
+  return 1;
+}
+
+static int gpu_read_mib(const char *dir, const char *file, unsigned long long *out) {
+  char path[256], buf[64];
+  snprintf(path, sizeof(path), "%s/%s", dir, file);
+  FILE *fp = fopen(path, "r");
+  if (!fp)
+    return 0;
+  unsigned long long bytes;
+  int ok = fgets(buf, sizeof(buf), fp) && gpu_parse_size(buf, &bytes);
+  fclose(fp);
+  if (ok)
+    *out = bytes / 1048576;
+  return ok;
+}
+
+// Keep the last successful sample when a counter is unavailable.
+static void gpu_used_sysfs(struct gpu_info *g) {
+  if (g->usage_source != GPU_SYSFS)
     return;
+  if (g->vram && gpu_read_mib(g->dev_dir, "mem_info_vram_used", &g->vram_used))
+    g->have_vram_used = 1;
+  if (g->gtt && gpu_read_mib(g->dev_dir, "mem_info_gtt_used", &g->gtt_used))
+    g->have_gtt_used = 1;
+}
+
+// amdgpu/radeon expose their memory through sysfs. VRAM is the card's own
+// memory — on an APU just the carve-out — while GTT is the aperture onto
+// system RAM, which is where an APU actually allocates from.
+static void gpu_mem_sysfs(struct gpu_info *g, const char *dev_dir) {
+  gpu_read_mib(dev_dir, "mem_info_vram_total", &g->vram);
+  gpu_read_mib(dev_dir, "mem_info_gtt_total", &g->gtt);
+  if (!g->vram && !g->gtt)
+    return;
+  snprintf(g->dev_dir, sizeof(g->dev_dir), "%s", dev_dir);
+  g->usage_source = GPU_SYSFS;
+  gpu_used_sysfs(g);
+}
+
+// nvidia-smi is a subprocess, so its rows are refreshed every Nth tick
+// instead of every second.
+#define GPU_NVIDIA_TICKS 5
+static int gpu_has_nvidia;
+static int gpu_nvidia_tick;
+
+// Everything NVIDIA, whether or not a DRM node exists for it.
+static void gpu_nvidia(void) {
+  FILE *fp = popen(
+      "nvidia-smi --query-gpu=pci.bus_id,name,memory.total,memory.used "
+      "--format=csv,noheader,nounits 2>/dev/null",
+      "r");
+  if (!fp)
+    return;
+  char line[256];
+  while (fgets(line, sizeof(line), fp)) {
+    // The CSV is not quoted, so a comma in the name would shift the fields.
+    // Bus id never has one and the last two fields are numbers, so split
+    // off the first field from the left and the two numbers from the right;
+    // whatever is left in between is the name.
+    char *comma = strchr(line, ',');
+    if (!comma)
+      continue;
+    *comma++ = '\0';
+    char *name = comma;
+    comma = strrchr(name, ',');
+    if (!comma)
+      continue;
+    *comma++ = '\0';
+    char *used = comma;
+    comma = strrchr(name, ',');
+    if (!comma)
+      continue;
+    *comma++ = '\0';
+    unsigned long long total;
+    if (!gpu_parse_size(comma, &total))
+      continue;
+    name = strip_ws(name);
+    const char *bus = strip_ws(line);
+    if (!name[0] || !total)
+      continue; // malformed line
+    struct gpu_info *g = gpu_find(bus);
+    if (!g) {
+      // A board appearing mid-animation is not worth reflowing the output.
+      if (is_refresh_pass)
+        continue;
+      if (gpu_add(name, "Discrete", bus) < 0)
+        continue;
+      g = &gpus[gpu_count - 1];
+    } else if (strcmp(g->name, "NVIDIA GPU") == 0) {
+      // DRM found the board but lspci could not name it; take nvidia-smi's.
+      snprintf(g->name, sizeof(g->name), "%s", name);
+    }
+    g->vram = total;
+    g->usage_source = GPU_NVIDIA;
+    if (gpu_parse_size(used, &g->vram_used))
+      g->have_vram_used = 1;
+    gpu_has_nvidia = 1;
+  }
+  pclose(fp);
+}
+
+// Refresh tick: re-read what changes, leave names, totals and rows alone.
+static void gpu_refresh(void) {
+  int redraw = 0;
+  for (int i = 0; i < gpu_count; i++)
+    if (gpus[i].usage_source == GPU_SYSFS) {
+      gpu_used_sysfs(&gpus[i]);
+      redraw = 1;
+    }
+  gpu_nvidia_tick = (gpu_nvidia_tick + 1) % GPU_NVIDIA_TICKS;
+  if (gpu_has_nvidia && gpu_nvidia_tick == 0) {
+    gpu_nvidia();
+    redraw = 1;
+  }
+  if (redraw)
+    for (int i = 0; i < gpu_count; i++)
+      gpu_report(i);
+}
+#endif
+
+#ifdef __APPLE__
+// system_profiler prints "VRAM (Total): 1536 MB" on cards that have their own
+// memory; Apple Silicon GPUs have none and omit the key entirely.
+static unsigned long long gpu_vram_profiler(const char *val) {
+  unsigned long long n = strtoull(val, NULL, 10);
+  if (!n)
+    return 0;
+  unsigned long long mib = 0;
+  for (const char *p = val; *p; p++) {
+    char c = (char)tolower((unsigned char)*p);
+    if (c == 't')
+      mib = n * 1024 * 1024;
+    else if (c == 'g')
+      mib = n * 1024;
+    else if (c == 'm')
+      mib = n;
+    else if (c == 'k')
+      mib = n / 1024;
+  }
+  return mib;
+}
+#endif
+
+static void gather_gpu(void) {
+#ifdef __APPLE__
+  // No usage figures to poll, and re-running system_profiler every second
+  // would cost more than the animation itself.
+  if (is_refresh_pass)
+    return;
+  gpu_count = 0;
+  FILE *fp = popen("system_profiler SPDisplaysDataType 2>/dev/null", "r");
+  if (!fp)
+    return;
+  char buf[512];
+  while (fgets(buf, sizeof(buf), fp)) {
+    char *p = strstr(buf, "Chipset Model:");
+    const char *key = "Chipset Model:";
+    if (!p) {
+      p = strstr(buf, "Chip:");
+      key = "Chip:";
+    }
+    if (p) {
+      char *v = strip_ws(p + strlen(key));
+      if (*v)
+        gpu_add(v, "", "");
+      continue;
+    }
+    p = strstr(buf, "VRAM (Total):");
+    if (p && gpu_count > 0)
+      gpus[gpu_count - 1].vram =
+          gpu_vram_profiler(strip_ws(p + strlen("VRAM (Total):")));
+  }
+  pclose(fp);
+#else
+  if (is_refresh_pass) {
+    gpu_refresh();
+    return;
+  }
+  gpu_count = 0;
+  gpu_has_nvidia = 0;
+  DIR *d = opendir("/sys/class/drm");
   struct dirent *ent;
-  while ((ent = readdir(d))) {
+  // No /sys/class/drm at all is fine — NVIDIA-only boxes still get listed.
+  while (d && (ent = readdir(d))) {
     // Only cardN (not cardN-CONNECTOR or renderD*)
     if (strncmp(ent->d_name, "card", 4) != 0)
       continue;
@@ -2879,7 +3184,7 @@ static void gather_gpu(void) {
     FILE *fp = fopen(path, "r");
     if (!fp)
       continue;
-    char driver[32] = "", pci_id[16] = "", compat[64] = "";
+    char driver[32] = "", pci_id[16] = "", compat[64] = "", slot[32] = "";
     char buf[256];
     while (fgets(buf, sizeof(buf), fp)) {
       if (strncmp(buf, "DRIVER=", 7) == 0) {
@@ -2888,6 +3193,12 @@ static void gather_gpu(void) {
         while (l > 0 && (v[l - 1] == '\n' || v[l - 1] == '\r'))
           v[--l] = '\0';
         strncpy(driver, v, sizeof(driver) - 1);
+      } else if (strncmp(buf, "PCI_SLOT_NAME=", 14) == 0) {
+        char *v = buf + 14;
+        int l = strlen(v);
+        while (l > 0 && (v[l - 1] == '\n' || v[l - 1] == '\r'))
+          v[--l] = '\0';
+        strncpy(slot, v, sizeof(slot) - 1);
       } else if (strncmp(buf, "PCI_ID=", 7) == 0) {
         char *v = buf + 7;
         int l = strlen(v);
@@ -2963,13 +3274,23 @@ static void gather_gpu(void) {
 
     if (!name[0])
       continue;
-    if (type[0])
-      add_info("GPU", "%s [%s]", name, type);
-    else
-      add_info("GPU", "%s", name);
+    int idx = gpu_add(name, type, slot);
+    if (idx < 0)
+      break;
+    snprintf(path, sizeof(path), "/sys/class/drm/%s/device", ent->d_name);
+    gpu_mem_sysfs(&gpus[idx], path);
   }
-  closedir(d);
+  if (d)
+    closedir(d);
+
+  gpu_nvidia();
 #endif
+
+  int first_line = fetch_line_count;
+  for (int i = 0; i < gpu_count; i++)
+    gpu_report(i);
+  if (current_field == F_GPU && fetch_line_count > first_line)
+    field_line[F_GPU] = first_line;
 }
 
 static void gather_memory(void) {
@@ -4990,9 +5311,10 @@ int main(int argc, char **argv) {
       }
     }
     // Refresh fast dynamic fields every ~1 second (20 frames).
-    // Only uptime/memory/swap/battery — they're pure /proc and /sys
-    // reads, no popen, so they don't hitch the animation. Disk/ip use
-    // popen and stay static (user can restart to refresh those).
+    // Uptime/memory/swap/battery are pure /proc and /sys reads, no popen,
+    // so they don't hitch the animation. GPU usage is sysfs too; its one
+    // subprocess (nvidia-smi, ~25 ms per call on a two-board box) only runs
+    // every 5th tick. Disk/ip use popen and stay static (restart to refresh).
     if (show_info && frame > 0 && frame % 20 == 0) {
       is_refresh_pass = 1;
       if (field_line[F_UPTIME] >= 0) {
@@ -5010,6 +5332,10 @@ int main(int argc, char **argv) {
       if (field_line[F_BATTERY] >= 0) {
         current_field = F_BATTERY;
         gather_battery();
+      }
+      if (field_line[F_GPU] >= 0) {
+        current_field = F_GPU;
+        gather_gpu();
       }
       current_field = -1;
       is_refresh_pass = 0;

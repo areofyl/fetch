@@ -441,6 +441,83 @@ static void test_pci_ids_lookup(void) {
 }
 #endif
 
+#ifndef __APPLE__
+#include <sys/stat.h>
+
+static void write_fixture(const char *path, const char *data) {
+  FILE *fp = fopen(path, "w");
+  CHECK(fp != NULL);
+  if (!fp)
+    return;
+  CHECK(fputs(data, fp) >= 0);
+  CHECK(fclose(fp) == 0);
+}
+
+static void test_gpu_refresh(void) {
+  char dir[] = "/tmp/fetch-gpu-XXXXXX";
+  if (!mkdtemp(dir)) {
+    CHECK(0);
+    return;
+  }
+  char smi[96], total[96], used[96];
+  snprintf(smi, sizeof(smi), "%s/nvidia-smi", dir);
+  snprintf(total, sizeof(total), "%s/mem_info_vram_total", dir);
+  snprintf(used, sizeof(used), "%s/mem_info_vram_used", dir);
+  write_fixture(smi, "#!/bin/sh\necho '00000001:0A:00.0, Test GPU, 8192, 512'\n");
+  CHECK(chmod(smi, 0700) == 0);
+  const char *old_path = getenv("PATH");
+  char *path = old_path ? strdup(old_path) : NULL;
+  CHECK(setenv("PATH", dir, 1) == 0);
+
+  gpu_count = 0;
+  gpu_add("NVIDIA GPU", "Discrete", "0001:0a:00.0");
+  gpu_mem_sysfs(&gpus[0], dir);
+  gpu_add("AMD GPU", "Discrete", "0000:0a:00.0");
+  CHECK(gpu_find("00000001:0A:00.0") == &gpus[0]);
+  CHECK(gpu_find("00000000:0A:00.0") == &gpus[1]);
+  CHECK(gpu_find("0002:0a:00.0") == NULL);
+  gpu_nvidia();
+  CHECK(gpu_count == 2 && gpus[0].vram_used == 512);
+
+  fetch_line_count = box_width = 0;
+  current_field = F_GPU;
+  gpu_report(0);
+  gpu_report(1);
+  field_line[F_GPU] = 0;
+  is_refresh_pass = 1;
+  gpu_refresh();
+  CHECK(gpus[0].vram_used == 512);
+  write_fixture(total, "8388608\n");
+  write_fixture(used, "2097152\n");
+  gpu_mem_sysfs(&gpus[1], dir);
+  CHECK(gpus[1].vram_used == 2);
+  gpu_refresh();
+  CHECK(gpus[0].vram_used == 512);
+  write_fixture(used, "invalid\n");
+  gpu_refresh();
+  CHECK(gpus[1].vram_used == 2);
+  unlink(used);
+  gpu_refresh();
+  CHECK(gpus[1].vram_used == 2);
+  write_fixture(used, "0\n");
+  write_fixture(smi, "#!/bin/sh\necho '00000001:0A:00.0, Test GPU, 8192, N/A'\n");
+  gpu_refresh();
+  CHECK(gpus[1].vram_used == 0);
+  CHECK(gpus[0].vram_used == 512);
+  CHECK(strstr(fetch_lines[0], "512 MiB/8.0 GiB") != NULL);
+  CHECK(strstr(fetch_lines[1], "0 MiB/8 MiB") != NULL);
+  current_field = -1;
+  is_refresh_pass = 0;
+
+  CHECK((path ? setenv("PATH", path, 1) : unsetenv("PATH")) == 0);
+  free(path);
+  unlink(used);
+  unlink(total);
+  unlink(smi);
+  rmdir(dir);
+}
+#endif
+
 int main(void) {
   test_info_bounds();
   test_box_without_title();
@@ -457,6 +534,7 @@ int main(void) {
   test_solid_edges();
 #ifndef __APPLE__
   test_pci_ids_lookup();
+  test_gpu_refresh();
 #endif
   printf("Shared unit tests: %s\n", failures ? "FAILED" : "passed");
   return failures ? 1 : 0;
