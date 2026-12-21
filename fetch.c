@@ -2705,7 +2705,8 @@ struct gpu_info {
   // Sizes in MiB, 0 when the source does not report that pool. GTT is the
   // aperture onto system RAM - on an APU that is what gets allocated from.
   unsigned long long vram, vram_used, gtt, gtt_used;
-  int live; // something reports usage, so used/total is worth showing
+  enum { GPU_STATIC, GPU_SYSFS, GPU_NVIDIA } usage_source;
+  int have_vram_used, have_gtt_used;
 };
 
 
@@ -2746,17 +2747,18 @@ static void gpu_cap(const struct gpu_info *g, char *out, size_t outsz) {
   char vram[64] = "", gtt[64] = "";
   const struct {
     unsigned long long total, used;
+    int have_used;
     char *dst;
     size_t dstsz;
-  } pools[] = {{g->vram, g->vram_used, vram, sizeof(vram)},
-               {g->gtt, g->gtt_used, gtt, sizeof(gtt)}};
+  } pools[] = {{g->vram, g->vram_used, g->have_vram_used, vram, sizeof(vram)},
+               {g->gtt, g->gtt_used, g->have_gtt_used, gtt, sizeof(gtt)}};
 
   for (int p = 0; p < 2; p++) {
     if (!pools[p].total)
       continue;
     char total[24];
     format_mib(pools[p].total, total, sizeof(total));
-    if (g->live) {
+    if (pools[p].have_used) {
       char used[24];
       format_mib(pools[p].used, used, sizeof(used));
       snprintf(pools[p].dst, pools[p].dstsz, "%s/%s", used, total);
@@ -2799,9 +2801,11 @@ static void gpu_report(int i) {
 }
 
 #ifndef __APPLE__
-static const char *busid_tail(const char *in) {
-  const char *c = strchr(in, ':');
-  return c ? c + 1 : in;
+// nvidia-smi pads the PCI domain to eight digits, sysfs to four.
+static const char *busid_normalized(const char *bus) {
+  while (bus[0] == '0' && isxdigit((unsigned char)bus[1]))
+    bus++;
+  return bus;
 }
 
 // PCI bus ids are hex, but sysfs and nvidia-smi don't agree on case.
@@ -2816,52 +2820,61 @@ static int str_ieq(const char *a, const char *b) {
 }
 
 static struct gpu_info *gpu_find(const char *bus) {
-  const char *tail = busid_tail(bus);
-  if (!tail[0])
+  bus = busid_normalized(bus);
+  if (!bus[0])
     return NULL;
   for (int i = 0; i < gpu_count; i++)
-    if (gpus[i].bus[0] && str_ieq(busid_tail(gpus[i].bus), tail))
+    if (gpus[i].bus[0] && str_ieq(busid_normalized(gpus[i].bus), bus))
       return &gpus[i];
   return NULL;
 }
 
-static unsigned long long read_ull(const char *path) {
+static int gpu_parse_size(char *text, unsigned long long *out) {
+  char *start = strip_ws(text), *end;
+  if (!isdigit((unsigned char)*start))
+    return 0;
+  errno = 0;
+  unsigned long long value = strtoull(start, &end, 10);
+  if (errno || *end)
+    return 0;
+  *out = value;
+  return 1;
+}
+
+static int gpu_read_mib(const char *dir, const char *file, unsigned long long *out) {
+  char path[256], buf[64];
+  snprintf(path, sizeof(path), "%s/%s", dir, file);
   FILE *fp = fopen(path, "r");
   if (!fp)
     return 0;
-  char buf[64] = "";
-  if (!fgets(buf, sizeof(buf), fp))
-    buf[0] = '\0';
+  unsigned long long bytes;
+  int ok = fgets(buf, sizeof(buf), fp) && gpu_parse_size(buf, &bytes);
   fclose(fp);
-  return strtoull(buf, NULL, 10);
+  if (ok)
+    *out = bytes / 1048576;
+  return ok;
 }
 
-// Only usage moves, so this is all the refresh tick has to re-read.
+// Keep the last successful sample when a counter is unavailable.
 static void gpu_used_sysfs(struct gpu_info *g) {
-  char path[256];
-  if (!g->dev_dir[0])
+  if (g->usage_source != GPU_SYSFS)
     return;
-  if (g->vram) {
-    snprintf(path, sizeof(path), "%s/mem_info_vram_used", g->dev_dir);
-    g->vram_used = read_ull(path) / 1048576;
-  }
-  if (g->gtt) {
-    snprintf(path, sizeof(path), "%s/mem_info_gtt_used", g->dev_dir);
-    g->gtt_used = read_ull(path) / 1048576;
-  }
+  if (g->vram && gpu_read_mib(g->dev_dir, "mem_info_vram_used", &g->vram_used))
+    g->have_vram_used = 1;
+  if (g->gtt && gpu_read_mib(g->dev_dir, "mem_info_gtt_used", &g->gtt_used))
+    g->have_gtt_used = 1;
 }
 
 // amdgpu/radeon expose their memory through sysfs. VRAM is the card's own
 // memory — on an APU just the carve-out — while GTT is the aperture onto
 // system RAM, which is where an APU actually allocates from.
 static void gpu_mem_sysfs(struct gpu_info *g, const char *dev_dir) {
-  char path[256];
+  gpu_read_mib(dev_dir, "mem_info_vram_total", &g->vram);
+  gpu_read_mib(dev_dir, "mem_info_gtt_total", &g->gtt);
+  if (!g->vram && !g->gtt)
+    return;
   snprintf(g->dev_dir, sizeof(g->dev_dir), "%s", dev_dir);
-  snprintf(path, sizeof(path), "%s/mem_info_vram_total", dev_dir);
-  g->vram = read_ull(path) / 1048576;
-  snprintf(path, sizeof(path), "%s/mem_info_gtt_total", dev_dir);
-  g->gtt = read_ull(path) / 1048576;
-  g->live = g->vram || g->gtt;
+  g->usage_source = GPU_SYSFS;
   gpu_used_sysfs(g);
 }
 
@@ -2894,12 +2907,14 @@ static void gpu_nvidia(void) {
     if (!comma)
       continue;
     *comma++ = '\0';
-    unsigned long long used = strtoull(comma, NULL, 10);
+    char *used = comma;
     comma = strrchr(name, ',');
     if (!comma)
       continue;
     *comma++ = '\0';
-    unsigned long long total = strtoull(comma, NULL, 10);
+    unsigned long long total;
+    if (!gpu_parse_size(comma, &total))
+      continue;
     name = strip_ws(name);
     const char *bus = strip_ws(line);
     if (!name[0] || !total)
@@ -2917,8 +2932,9 @@ static void gpu_nvidia(void) {
       snprintf(g->name, sizeof(g->name), "%s", name);
     }
     g->vram = total;
-    g->vram_used = used;
-    g->live = 1;
+    g->usage_source = GPU_NVIDIA;
+    if (gpu_parse_size(used, &g->vram_used))
+      g->have_vram_used = 1;
     gpu_has_nvidia = 1;
   }
   pclose(fp);
@@ -2928,7 +2944,7 @@ static void gpu_nvidia(void) {
 static void gpu_refresh(void) {
   int redraw = 0;
   for (int i = 0; i < gpu_count; i++)
-    if (gpus[i].dev_dir[0]) {
+    if (gpus[i].usage_source == GPU_SYSFS) {
       gpu_used_sysfs(&gpus[i]);
       redraw = 1;
     }
