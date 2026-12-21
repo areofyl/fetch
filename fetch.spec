@@ -5,7 +5,7 @@ Summary:        Animated 3D fetch tool for your terminal
 
 License:        ISC
 URL:            https://github.com/areofyl/fetch
-Source0:        %{url}/archive/refs/heads/main.tar.gz#/fetch-%{version}.tar.gz
+Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/fetch-%{version}.tar.gz
 
 BuildRequires:  gcc
 BuildRequires:  make
@@ -18,7 +18,7 @@ Blinn-Phong shading. System info is gathered natively from /proc, /sys, and GTK
 config — no external dependencies required.
 
 %prep
-%autosetup -n fetch-main
+%autosetup -n fetch-%{version}
 
 %build
 %make_build
