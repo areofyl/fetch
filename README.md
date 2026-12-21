@@ -22,6 +22,18 @@ Press any key to stop. The keypress passes through to the shell, so it
 works as a startup fetch. Ctrl-C works too (but is less cool). Click and
 drag the logo to rotate it by hand, release to fling it spinning.
 
+### Upgrading from 2.x
+
+`--infinite` is gone. Running `fetch` now keeps the animation going until
+you press a key, so remove `--infinite` from your shell startup command.
+For scripts or anything that should stop on its own, use `--frames <n>`
+or `--duration <seconds>`:
+
+```
+fetch --frames 1
+fetch --duration 5
+```
+
 ## Install
 
 ```
@@ -197,14 +209,18 @@ not required:
 - **Theme/Icons/Font** - `~/.config/gtk-3.0/settings.ini`, `~/.gtkrc-2.0`, and Qt (`qt6ct`/`qt5ct`, `~/.config/kdeglobals`) on Linux, `defaults read` (macOS)
 - **Cursor** - `~/.config/gtk-3.0/settings.ini` (Linux only)
 - **CPU** - `/proc/cpuinfo`, device-tree (Apple Silicon), or `sysctl` (macOS)
-- **GPU** - every GPU, not just the one driving a monitor: on Linux DRM + `lspci` for names, memory from sysfs (amdgpu VRAM, plus the GTT aperture onto system RAM - that's what APUs actually allocate from) and `nvidia-smi` (also catches headless NVIDIA compute cards, which have no DRM node at all); on macOS `system_profiler`, with VRAM where the OS reports it — Apple Silicon GPUs have unified memory and no VRAM of their own
+- **GPU** - Linux lists GPUs using DRM and `pci.ids`, falling back to `lspci` for names. Memory comes from sysfs (AMD VRAM and GTT) and `nvidia-smi`, which also finds headless NVIDIA cards. On macOS, `system_profiler` lists GPUs and reports VRAM where available.
 - **Memory/Swap** - `/proc/meminfo` (Linux), `vm_stat` (macOS)
 - **Disk** - `statvfs()` + `/proc/mounts` (Linux), `getmntinfo` (macOS) – supports multiple mount points via config
 - **Battery** - `energy_now/energy_full` plus `model_name` (Linux), IOKit (macOS)
 - **Power Profile** - `/sys/firmware/acpi/platform_profile`, fallback `powerprofilesctl get 2>/dev/null` (Linux)
 - **Local IP** - `getifaddrs()`
 
-Stats like memory, swap, uptime and per-GPU memory usage update in real-time while the logo spins.
+On Linux, all detected batteries are shown, with internal batteries first.
+Disconnected devices keep their row and show `Disconnected`. Devices connected
+after startup won't get a new row until you restart fetch.
+
+Stats like memory, swap, battery, uptime, and per-GPU memory usage update in real-time while the logo spins.
 
 ## Config
 

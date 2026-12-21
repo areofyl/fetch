@@ -986,14 +986,14 @@ enum {
 
 static int field_enabled[F_COUNT];
 static int field_order[MAX_FIELDS];
-static int field_line[F_COUNT]; // first line of each field (-1 if not shown)
+static int field_line[F_COUNT]; // line index for each field (-1 if not shown)
 static int current_field = -1;  // which field is currently being gathered
 static int field_count = 0;
 static char custom_label[MAX_CUSTOM][64];
 static char custom_value[MAX_CUSTOM][256];
 static int custom_count = 0;
 static int is_refresh_pass = 0;     // 1 during the animation refresh tick
-static char label_color[16] = "35"; // default magenta
+static char label_color[32] = "35"; // default magenta
 static int config_height = 0;       // 0 = auto (match info lines)
 static float size_scale = 1.0f;
 static float config_speed = 0.0f;
@@ -1344,66 +1344,49 @@ static void add_line(const char *line) {
 // If the current field already has a line index, update it in place.
 
 static int box_width = 0; // >0 once box_wrap_lines() has run
-
-static void v_info_line(char *out, size_t outsz, const char *label,
-                        const char *fmt, va_list ap) {
-  char val[MAX_LINE_LEN];
-  vsnprintf(val, sizeof(val), fmt, ap);
-  snprintf(out, outsz, "\033[1;%sm%s\033[0m: %s", label_color, label, val);
-  sanitize_text(out);
-}
-
-// Overwrite an existing row, keeping the box padding intact.
-static void write_line(int idx, const char *line) {
-  if (idx < 0 || idx >= fetch_line_count)
-    return;
-  if (box_width > 0) {
-    int w = visible_width(line);
-    int pad = box_width - w;
-    if (pad < 0) pad = 0;
-    char boxed[MAX_LINE_LEN];
-    snprintf(boxed, sizeof(boxed), "\xe2\x94\x82 %s%*s \xe2\x94\x82", line, pad,
-             "");
-    strncpy(fetch_lines[idx], boxed, MAX_LINE_LEN - 1);
-  } else {
-    strncpy(fetch_lines[idx], line, MAX_LINE_LEN - 1);
-  }
-  fetch_lines[idx][MAX_LINE_LEN - 1] = '\0';
-}
+// Row within a multi-line field during battery and GPU refreshes.
+static int refresh_offset = 0;
 
 static void add_info(const char *label, const char *fmt, ...) {
-  char line[MAX_LINE_LEN];
+  char val[MAX_LINE_LEN];
   va_list ap;
   va_start(ap, fmt);
-  v_info_line(line, sizeof(line), label, fmt, ap);
+  vsnprintf(val, sizeof(val), fmt, ap);
   va_end(ap);
+
+  char line[MAX_LINE_LEN];
+  snprintf(line, sizeof(line), "\033[1;%sm%s\033[0m: %s", label_color, label,
+           val);
+  sanitize_text(line);
 
   // Refresh tick: replace the field's line in place. Initial pass: always
   // append a new line (so gathers that emit multiple rows, like multi-GPU,
   // don't overwrite themselves).
   if (is_refresh_pass && current_field >= 0 && field_line[current_field] >= 0) {
-    write_line(field_line[current_field], line);
+    int idx = field_line[current_field] + refresh_offset;
+    // A row can sit past the last line (clipped when the box was built) or
+    // on the box's bottom border; there is nothing to update then.
+    if (idx >= fetch_line_count - (box_width > 0 ? 1 : 0))
+      return;
+    if (box_width > 0) {
+      int w = visible_width(line);
+      int pad = box_width - w;
+      if (pad < 0) pad = 0;
+      char boxed[MAX_LINE_LEN];
+      snprintf(boxed, sizeof(boxed), "\xe2\x94\x82 %s%*s \xe2\x94\x82", line,
+               pad, "");
+      strncpy(fetch_lines[idx], boxed, MAX_LINE_LEN - 1);
+    } else {
+      strncpy(fetch_lines[idx], line, MAX_LINE_LEN - 1);
+    }
+    fetch_lines[idx][MAX_LINE_LEN - 1] = '\0';
     return;
   }
   if (fetch_line_count >= MAX_FETCH_LINES)
     return;
-  if (current_field >= 0 && field_line[current_field] < 0)
+  if (current_field >= 0)
     field_line[current_field] = fetch_line_count;
   add_line(line);
-}
-
-// Update one specific row of a field that spans several lines, given as an
-// offset from the line the field started on (see field_line[]).
-static void update_info(int label_line, int row, const char *label,
-                        const char *fmt, ...) {
-  if (label_line < 0)
-    return;
-  char line[MAX_LINE_LEN];
-  va_list ap;
-  va_start(ap, fmt);
-  v_info_line(line, sizeof(line), label, fmt, ap);
-  va_end(ap);
-  write_line(label_line + row, line);
 }
 
 // Wrap the info lines (skipping the "user@host" title + separator) in a
@@ -2580,17 +2563,68 @@ static void gather_cpu(void) {
 // AD106M [GeForce RTX 4070 Max-Q / Mobile] (rev a1)"
 // We prefer the bracket content; otherwise the chunk after "Corporation ".
 #ifndef __APPLE__
+// Read pci.ids instead of running lspci: lspci reads config space, which
+// wakes a runtime-suspended dGPU and can stall startup for ~2s.
+static int pci_ids_lookup(FILE *fp, unsigned ven, unsigned dev, char *line,
+                          int linelen) {
+  char buf[512], vname[256] = "";
+  int in_vendor = 0;
+  while (fgets(buf, sizeof(buf), fp)) {
+    if (buf[0] == '#' || buf[0] == '\n')
+      continue;
+    buf[strcspn(buf, "\r\n")] = '\0';
+    unsigned id;
+    if (buf[0] != '\t') {
+      if (in_vendor || (buf[0] == 'C' && buf[1] == ' '))
+        return 0;
+      if (sscanf(buf, "%x", &id) == 1 && id == ven && strlen(buf) > 6) {
+        in_vendor = 1;
+        snprintf(vname, sizeof(vname), "%s", buf + 6);
+      }
+    } else if (in_vendor && buf[1] != '\t' && strlen(buf) > 7 &&
+               sscanf(buf + 1, "%x", &id) == 1 && id == dev) {
+      snprintf(line, linelen, "00:00.0 VGA compatible controller: %s %s",
+               vname, buf + 7);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int gpu_lookup_pci_ids(const char *pci_id, char *line, int linelen) {
+  static const char *paths[] = {"/usr/share/hwdata/pci.ids",
+                                "/usr/share/misc/pci.ids",
+                                "/usr/share/pci.ids"};
+  unsigned ven, dev;
+  if (sscanf(pci_id, "%x:%x", &ven, &dev) != 2)
+    return 0;
+  for (int i = 0; i < 3; i++) {
+    FILE *fp = fopen(paths[i], "r");
+    if (!fp)
+      continue;
+    int ok = pci_ids_lookup(fp, ven, dev, line, linelen);
+    fclose(fp);
+    return ok;
+  }
+  return 0;
+}
+
 static int gpu_lookup_lspci(const char *pci_id, char *out, int outlen) {
   if (!pci_id || !pci_id[0])
     return 0;
-  char cmd[128];
-  snprintf(cmd, sizeof(cmd), "lspci -d %s 2>/dev/null", pci_id);
-  FILE *fp = popen(cmd, "r");
-  if (!fp)
-    return 0;
-  char line[256];
+  char line[512];
   int ok = 0;
-  if (fgets(line, sizeof(line), fp)) {
+  FILE *fp = NULL;
+  int have = gpu_lookup_pci_ids(pci_id, line, sizeof(line));
+  if (!have) {
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "lspci -d %s 2>/dev/null", pci_id);
+    fp = popen(cmd, "r");
+    if (!fp)
+      return 0;
+    have = fgets(line, sizeof(line), fp) != NULL;
+  }
+  if (have) {
     int l = strlen(line);
     while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r'))
       line[--l] = '\0';
@@ -2653,7 +2687,8 @@ static int gpu_lookup_lspci(const char *pci_id, char *out, int outlen) {
       ok = 1;
     }
   }
-  pclose(fp);
+  if (fp)
+    pclose(fp);
   return ok;
 }
 
@@ -2673,7 +2708,11 @@ static int str_ci_contains(const char *haystack, const char *needle) {
   return 0;
 }
 
-static int amd_name_is_igpu(const char *name) {
+// Better to show no [Integrated]/[Discrete] tag than a wrong one.
+enum gpu_kind { GPU_UNKNOWN = -1, GPU_DISCRETE = 0, GPU_INTEGRATED = 1 };
+
+// Last resort for AMD, when the driver can't be asked: go by the name alone.
+static int amd_name_gpu_kind(const char *name) {
   static const char *codenames[] = {
       "Raphael",     "Phoenix",     "Phoenix2",  "Hawk Point",
       "Renoir",      "Cezanne",     "Rembrandt", "Picasso",
@@ -2682,8 +2721,112 @@ static int amd_name_is_igpu(const char *name) {
       NULL};
   for (int i = 0; codenames[i]; i++)
     if (str_ci_contains(name, codenames[i]))
-      return 1;
-  return 0;
+      return GPU_INTEGRATED;
+
+  if (str_ci_contains(name, "RX ") || str_ci_contains(name, "Pro ") ||
+      str_ci_contains(name, "Instinct"))
+    return GPU_DISCRETE;
+  // "Radeon Graphics" is what AMD calls its integrated GPUs. 
+  if (str_ci_contains(name, "Radeon Graphics"))
+    return GPU_INTEGRATED;
+  const char *r = strstr(name, "Radeon ");
+  if (r) {
+    r += 7;
+    int digits = 0;
+    while (r[digits] >= '0' && r[digits] <= '9')
+      digits++;
+    char suffix = r[digits];
+    char after = suffix ? r[digits + 1] : '\0';
+    if (digits >= 3 && (suffix == 'M' || suffix == 'S') &&
+        (after == '\0' || after == ' ' || after == '/'))
+      return GPU_INTEGRATED;
+  }
+  return GPU_UNKNOWN;
+}
+
+// Minimal copy of struct drm_amdgpu_info from amdgpu_drm.h, enough to ask
+// the kernel for AMDGPU_INFO_DEV_INFO without depending on libdrm.
+struct amdgpu_info_min {
+  uint64_t return_pointer;
+  uint32_t return_size;
+  uint32_t query;
+  uint32_t request_union[4]; // unused for DEV_INFO
+};
+#define AMDGPU_MIN_INFO _IOW('d', 0x40 + 0x05, struct amdgpu_info_min)
+#define AMDGPU_MIN_INFO_DEV_INFO 0x16
+#define AMDGPU_MIN_IDS_FLAGS_OFFSET 136 // offsetof(drm_amdgpu_info_device, ids_flags)
+#define AMDGPU_MIN_IDS_FLAGS_FUSION 0x1 // set on APUs
+
+// AMDGPU_INFO is DRM_AUTH, which a second opener of the card node fails
+// unless it's master. The render node is always allowed, so find that.
+static int find_render_node(const char *card, char *out, size_t outsz) {
+  char path[320];
+  snprintf(path, sizeof(path), "/sys/class/drm/%s/device/drm", card);
+  DIR *d = opendir(path);
+  if (!d)
+    return 0;
+  struct dirent *e;
+  int found = 0;
+  while ((e = readdir(d))) {
+    if (strncmp(e->d_name, "renderD", 7) == 0) {
+      snprintf(out, outsz, "/dev/dri/%s", e->d_name);
+      found = 1;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
+// Returns 1 if the GPU is an APU (integrated), 0 if discrete, -1 if the
+// driver couldn't be asked. want_device_id (from PCI_ID, 0 = skip) is
+// checked against what the kernel reports, so a layout mismatch falls back
+// to the name heuristic instead of returning garbage.
+static int amdgpu_is_apu(const char *card, unsigned want_device_id) {
+  char node[300];
+  if (!find_render_node(card, node, sizeof(node)))
+    return -1;
+  int fd = open(node, O_RDWR | O_CLOEXEC);
+  if (fd < 0)
+    return -1;
+
+  unsigned char info[512];
+  memset(info, 0, sizeof(info));
+  struct amdgpu_info_min req;
+  memset(&req, 0, sizeof(req));
+  req.return_pointer = (uint64_t)(uintptr_t)info;
+  req.return_size = sizeof(info);
+  req.query = AMDGPU_MIN_INFO_DEV_INFO;
+  int ret = ioctl(fd, AMDGPU_MIN_INFO, &req);
+  close(fd);
+  if (ret != 0)
+    return -1;
+
+  uint32_t device_id;
+  memcpy(&device_id, info, sizeof(device_id));
+  if (want_device_id && device_id != want_device_id)
+    return -1;
+
+  uint64_t flags;
+  memcpy(&flags, info + AMDGPU_MIN_IDS_FLAGS_OFFSET, sizeof(flags));
+  return (flags & AMDGPU_MIN_IDS_FLAGS_FUSION) ? 1 : 0;
+}
+
+// The [Integrated]/[Discrete] tag for a GPU, or "" when there is no good
+// basis for one. amd_apu is amdgpu_is_apu()'s answer: 1 or 0 if the driver
+// said, -1 if it couldn't be asked, in which case the AMD name decides.
+static const char *classify_gpu(const char *driver, const char *name, int amd_apu) {
+  int kind = GPU_UNKNOWN;
+  if (!strcmp(driver, "i915") || !strcmp(driver, "xe"))
+    kind = GPU_INTEGRATED; 
+  else if (!strcmp(driver, "nvidia") || !strcmp(driver, "nouveau"))
+    kind = GPU_DISCRETE;
+  else if (!strcmp(driver, "amdgpu"))
+    kind = amd_apu >= 0 ? (amd_apu ? GPU_INTEGRATED : GPU_DISCRETE)
+                        : amd_name_gpu_kind(name);
+  return kind == GPU_INTEGRATED ? "Integrated"
+         : kind == GPU_DISCRETE ? "Discrete"
+                                : "";
 }
 #endif
 
@@ -2794,10 +2937,9 @@ static void gpu_report(int i) {
   else
     snprintf(msg, sizeof(msg), "%s", g->name);
 
-  if (is_refresh_pass)
-    update_info(field_line[F_GPU], i, "GPU", "%s", msg);
-  else
-    add_info("GPU", "%s", msg);
+  refresh_offset = i;
+  add_info("GPU", "%s", msg);
+  refresh_offset = 0;
 }
 
 #ifndef __APPLE__
@@ -3116,12 +3258,18 @@ static void gather_gpu(void) {
     }
 
     if (!type[0]) {
-      if (!strcmp(driver, "i915") || !strcmp(driver, "xe"))
-        type = "Integrated";
-      else if (!strcmp(driver, "nvidia") || !strcmp(driver, "nouveau"))
-        type = "Discrete";
-      else if (!strcmp(driver, "amdgpu"))
-        type = amd_name_is_igpu(name) ? "Integrated" : "Discrete";
+      // For AMD the driver is asked first (PCI_ID is "VVVV:DDDD", DDDD is the
+      // device id the kernel should echo back). Whatever it can't say is left
+      // to classify_gpu(), which falls back to the name.
+      int apu = -1;
+      if (!strcmp(driver, "amdgpu")) {
+        unsigned want = 0;
+        const char *colon = strchr(pci_id, ':');
+        if (colon)
+          want = (unsigned)strtoul(colon + 1, NULL, 16);
+        apu = amdgpu_is_apu(ent->d_name, want);
+      }
+      type = classify_gpu(driver, name, apu);
     }
 
     if (!name[0])
@@ -3138,8 +3286,11 @@ static void gather_gpu(void) {
   gpu_nvidia();
 #endif
 
+  int first_line = fetch_line_count;
   for (int i = 0; i < gpu_count; i++)
     gpu_report(i);
+  if (current_field == F_GPU && fetch_line_count > first_line)
+    field_line[F_GPU] = first_line;
 }
 
 static void gather_memory(void) {
@@ -3306,6 +3457,231 @@ static void gather_disk(void) {
     gather_disk_one(extra_disks[i]);
 }
 
+#if !(defined(__APPLE__) && !defined(LEGACY_IOKIT))
+#define MAX_BATTERIES 16
+#define BAT_NAME_SIZE 64
+
+// Where the batteries live. A variable so the tests can point it at a fake tree.
+static const char *power_supply_dir = "/sys/class/power_supply";
+
+struct bat_entry {
+  char name[BAT_NAME_SIZE];
+  int peripheral;
+};
+
+// One row per battery shown, in the order of the initial pass. A row keeps
+// its device and label for the whole run, so a refresh updates the same line
+// for the same device however the other devices come and go.
+static struct {
+  char name[BAT_NAME_SIZE];
+  char label[80];
+} battery_rows[MAX_BATTERIES];
+static int battery_row_count = 0;
+
+static void copy_bat_name(char *dst, const char *src) {
+  snprintf(dst, BAT_NAME_SIZE, "%.*s", BAT_NAME_SIZE - 1, src);
+}
+
+static void battery_path(char *out, size_t size, const char *bat_name,
+                         const char *file) {
+  snprintf(out, size, "%s/%s/%s", power_supply_dir, bat_name, file);
+}
+
+static int read_battery_long(const char *bat_name, const char *file,
+                             long *out) {
+  char path[PATH_MAX];
+  battery_path(path, sizeof(path), bat_name, file);
+  FILE *fp = fopen(path, "r");
+  if (!fp)
+    return 0;
+  int ok = fscanf(fp, "%ld", out) == 1;
+  fclose(fp);
+  return ok;
+}
+
+// "Battery (<model>)", or "Battery (<sysfs name>)" if the device has no
+// model or manufacturer to show.
+static void battery_label(const char *bat_name, char *label, size_t size) {
+  char path[PATH_MAX], model[64] = "";
+  battery_path(path, sizeof(path), bat_name, "model_name");
+  if (!try_read_first_line(path, model, sizeof(model))) {
+    battery_path(path, sizeof(path), bat_name, "manufacturer");
+    try_read_first_line(path, model, sizeof(model));
+  }
+  int len = strlen(model);
+  while (len > 0 && model[len - 1] == ' ')
+    model[--len] = '\0';
+  snprintf(label, size, "Battery (%s)", model[0] ? model : bat_name);
+}
+
+// Prints one line for a single power_supply entry. Returns 1 if there was a
+// reading to show.
+static int gather_one_battery(const char *bat_name) {
+  char path[PATH_MAX];
+  int capacity = -1;
+  char status[32] = "";
+
+  // Prefer energy_now/energy_full for accurate percentage
+  long energy_now = 0, energy_full = 0;
+  read_battery_long(bat_name, "energy_now", &energy_now);
+  read_battery_long(bat_name, "energy_full", &energy_full);
+  if (energy_full > 0)
+    capacity = (int)(energy_now * 100 / energy_full);
+
+  // Fall back to charge_now/charge_full
+  if (capacity < 0) {
+    long charge_now = 0, charge_full = 0;
+    read_battery_long(bat_name, "charge_now", &charge_now);
+    read_battery_long(bat_name, "charge_full", &charge_full);
+    if (charge_full > 0)
+      capacity = (int)(charge_now * 100 / charge_full);
+  }
+
+  // Last resort: capacity file (what peripherals like mice usually expose)
+  if (capacity < 0) {
+    long value;
+    if (read_battery_long(bat_name, "capacity", &value))
+      capacity = (int)value;
+  }
+
+  battery_path(path, sizeof(path), bat_name, "status");
+  try_read_first_line(path, status, sizeof(status));
+
+  // Get time remaining estimate from power_now
+  char time_str[64] = "";
+  if (energy_now > 0) {
+    long power_now = 0;
+    read_battery_long(bat_name, "power_now", &power_now);
+    // power_now is negative when discharging on some systems
+    if (power_now < 0)
+      power_now = -power_now;
+    if (power_now > 0) {
+      int mins_left = (int)((float)energy_now / power_now * 60);
+      int hours = mins_left / 60;
+      int mins = mins_left % 60;
+      if (hours > 0)
+        snprintf(time_str, sizeof(time_str), "%d hour%s, %d min%s remaining",
+                 hours, hours == 1 ? "" : "s", mins, mins == 1 ? "" : "s");
+      else
+        snprintf(time_str, sizeof(time_str), "%d min%s remaining", mins,
+                 mins == 1 ? "" : "s");
+    }
+  }
+
+  if (capacity < 0)
+    return 0;
+
+  char label[80];
+  battery_label(bat_name, label, sizeof(label));
+  const char *color = capacity >= 50 ? "32" : capacity >= 20 ? "93" : "31";
+  if (time_str[0] && status[0])
+    add_info(label, "\033[%sm%d%%\033[0m (%s) [%s]", color, capacity,
+             time_str, status);
+  else if (status[0])
+    add_info(label, "\033[%sm%d%%\033[0m [%s]", color, capacity, status);
+  else
+    add_info(label, "\033[%sm%d%%\033[0m", color, capacity);
+  return 1;
+}
+
+// Lists the batteries under power_supply_dir: internal ones first, then
+// peripherals (mice, keyboards, controllers, ...), each group sorted by name.
+static int list_batteries(struct bat_entry *bats, int max) {
+  DIR *psd = opendir(power_supply_dir);
+  if (!psd)
+    return 0;
+  int n = 0;
+  struct dirent *psent;
+  while ((psent = readdir(psd)) && n < max) {
+    if (psent->d_name[0] == '.' || strlen(psent->d_name) >= sizeof(bats[n].name))
+      continue;
+
+    char path[PATH_MAX], buf[32];
+    battery_path(path, sizeof(path), psent->d_name, "type");
+    if (!try_read_first_line(path, buf, sizeof(buf)) ||
+        strcasecmp(buf, "Battery") != 0)
+      continue; // skips AC adapters, USB-C ports, UPS, ...
+
+    // Needs at least a capacity reading to be worth showing
+    battery_path(path, sizeof(path), psent->d_name, "capacity");
+    if (access(path, R_OK) != 0)
+      continue;
+
+    // scope = "Device" marks a peripheral; "System" or missing means internal
+    battery_path(path, sizeof(path), psent->d_name, "scope");
+    int peripheral = try_read_first_line(path, buf, sizeof(buf)) &&
+                     strcasecmp(buf, "Device") == 0;
+
+    copy_bat_name(bats[n].name, psent->d_name);
+    bats[n].peripheral = peripheral;
+    n++;
+  }
+  closedir(psd);
+
+  // Insertion sort: internal before peripheral, then by name
+  for (int i = 1; i < n; i++) {
+    struct bat_entry key = bats[i];
+    int j = i - 1;
+    while (j >= 0 && (bats[j].peripheral > key.peripheral ||
+                      (bats[j].peripheral == key.peripheral &&
+                       strcmp(bats[j].name, key.name) > 0))) {
+      bats[j + 1] = bats[j];
+      j--;
+    }
+    bats[j + 1] = key;
+  }
+  return n;
+}
+
+// Refresh tick: update every row from the device it was created for.
+//  - A device that is still listed keeps its row, whatever else changed.
+//  - One that is gone gets "Disconnected" on its row. The row stays, since
+//    removing it would shift every line below it.
+//  - A gone device whose model comes back under another sysfs name (e.g.
+//    hidpp_battery_0 -> hidpp_battery_1) takes its old row back.
+//  - A device that wasn't there at startup has no row and is ignored until
+//    fetch is restarted.
+static void refresh_batteries(const struct bat_entry *bats, int n) {
+  int claimed[MAX_BATTERIES] = {0};
+  int match[MAX_BATTERIES];
+
+  for (int r = 0; r < battery_row_count; r++) {
+    match[r] = -1;
+    for (int i = 0; i < n; i++)
+      if (!claimed[i] && strcmp(battery_rows[r].name, bats[i].name) == 0) {
+        match[r] = i;
+        claimed[i] = 1;
+        break;
+      }
+  }
+  for (int r = 0; r < battery_row_count; r++) {
+    if (match[r] >= 0)
+      continue;
+    for (int i = 0; i < n; i++) {
+      char label[80];
+      if (claimed[i])
+        continue;
+      battery_label(bats[i].name, label, sizeof(label));
+      if (strcmp(label, battery_rows[r].label) == 0) {
+        match[r] = i;
+        claimed[i] = 1;
+        copy_bat_name(battery_rows[r].name, bats[i].name);
+        break;
+      }
+    }
+  }
+
+  for (int r = 0; r < battery_row_count; r++) {
+    refresh_offset = r;
+    if (match[r] < 0)
+      add_info(battery_rows[r].label, "\033[90mDisconnected\033[0m");
+    else if (!gather_one_battery(bats[match[r]].name))
+      add_info(battery_rows[r].label, "\033[90mUnavailable\033[0m");
+  }
+  refresh_offset = 0;
+}
+#endif
+
 static void gather_battery(void) {
 #if defined(__APPLE__) && !defined(LEGACY_IOKIT)
   CFTypeRef info = IOPSCopyPowerSourcesInfo();
@@ -3355,164 +3731,32 @@ static void gather_battery(void) {
   else
     add_info("Battery", "\033[%sm%d%%\033[0m", color, capacity);
 #else
-  // Find first battery in /sys/class/power_supply
-  char bat_name[64] = "";
-  DIR *psd = opendir("/sys/class/power_supply");
-  if (!psd)
+  struct bat_entry bats[MAX_BATTERIES];
+  int n = list_batteries(bats, MAX_BATTERIES);
+
+  if (is_refresh_pass) {
+    refresh_batteries(bats, n);
     return;
-  struct dirent *psent;
-  while ((psent = readdir(psd))) {
-    if (psent->d_name[0] == '.')
+  }
+
+  // Initial pass: one row per battery that has something to show.
+  battery_row_count = 0;
+  int first_line = fetch_line_count;
+  for (int i = 0; i < n; i++) {
+    int before = fetch_line_count;
+    gather_one_battery(bats[i].name);
+    if (fetch_line_count == before)
       continue;
-    char path[256];
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity",
-             psent->d_name);
-    FILE *test = fopen(path, "r");
-    if (test) {
-      fclose(test);
-      strncpy(bat_name, psent->d_name, sizeof(bat_name) - 1);
-      break;
-    }
-  }
-  closedir(psd);
-  if (!bat_name[0])
-    return;
-
-  char path[256];
-  FILE *fp;
-  int capacity = -1;
-  char status[32] = "";
-
-  // Prefer energy_now/energy_full for accurate percentage
-  long energy_now = 0, energy_full = 0;
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/energy_now",
-           bat_name);
-  fp = fopen(path, "r");
-  if (fp) {
-    if (fscanf(fp, "%ld", &energy_now) != 1)
-      energy_now = 0;
-    fclose(fp);
-  }
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/energy_full",
-           bat_name);
-  fp = fopen(path, "r");
-  if (fp) {
-    if (fscanf(fp, "%ld", &energy_full) != 1)
-      energy_full = 0;
-    fclose(fp);
-  }
-  if (energy_full > 0)
-    capacity = (int)(energy_now * 100 / energy_full);
-
-  // Fall back to charge_now/charge_full
-  if (capacity < 0) {
-    long charge_now = 0, charge_full = 0;
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/charge_now",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%ld", &charge_now) != 1)
-        charge_now = 0;
-      fclose(fp);
-    }
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/charge_full",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%ld", &charge_full) != 1)
-        charge_full = 0;
-      fclose(fp);
-    }
-    if (charge_full > 0)
-      capacity = (int)(charge_now * 100 / charge_full);
+    copy_bat_name(battery_rows[battery_row_count].name, bats[i].name);
+    battery_label(bats[i].name, battery_rows[battery_row_count].label,
+                  sizeof(battery_rows[0].label));
+    battery_row_count++;
   }
 
-  // Last resort: capacity file
-  if (capacity < 0) {
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/capacity",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%d", &capacity) != 1)
-        capacity = -1;
-      fclose(fp);
-    }
-  }
-
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/status", bat_name);
-  fp = fopen(path, "r");
-  if (fp) {
-    if (fgets(status, sizeof(status), fp)) {
-      int len = strlen(status);
-      while (len > 0 && (status[len - 1] == '\n' || status[len - 1] == '\r'))
-        status[--len] = '\0';
-    }
-    fclose(fp);
-  }
-
-  // Get time remaining estimate from power_now
-  char time_str[64] = "";
-  if (energy_now > 0) {
-    long power_now = 0;
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/power_now",
-             bat_name);
-    fp = fopen(path, "r");
-    if (fp) {
-      if (fscanf(fp, "%ld", &power_now) != 1)
-        power_now = 0;
-      fclose(fp);
-    }
-    // power_now is negative when discharging on some systems
-    if (power_now < 0)
-      power_now = -power_now;
-    if (power_now > 0) {
-      int mins_left = (int)((float)energy_now / power_now * 60);
-      int hours = mins_left / 60;
-      int mins = mins_left % 60;
-      if (hours > 0)
-        snprintf(time_str, sizeof(time_str), "%d hour%s, %d min%s remaining",
-                 hours, hours == 1 ? "" : "s", mins, mins == 1 ? "" : "s");
-      else
-        snprintf(time_str, sizeof(time_str), "%d min%s remaining", mins,
-                 mins == 1 ? "" : "s");
-    }
-  }
-
-  char model[64] = "";
-  snprintf(path, sizeof(path), "/sys/class/power_supply/%s/model_name",
-           bat_name);
-  fp = fopen(path, "r");
-  if (!fp) {
-    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/manufacturer",
-             bat_name);
-    fp = fopen(path, "r");
-  }
-  if (fp) {
-    if (fgets(model, sizeof(model), fp)) {
-      int len = strlen(model);
-      while (len > 0 && (model[len - 1] == '\n' || model[len - 1] == '\r' ||
-                         model[len - 1] == ' '))
-        model[--len] = '\0';
-    }
-    fclose(fp);
-  }
-
-  char label[80];
-  if (model[0])
-    snprintf(label, sizeof(label), "Battery (%s)", model);
-  else
-    snprintf(label, sizeof(label), "Battery");
-
-  if (capacity >= 0) {
-    const char *color = capacity >= 50 ? "32" : capacity >= 20 ? "93" : "31";
-    if (time_str[0] && status[0])
-      add_info(label, "\033[%sm%d%%\033[0m (%s) [%s]", color, capacity,
-               time_str, status);
-    else if (status[0])
-      add_info(label, "\033[%sm%d%%\033[0m [%s]", color, capacity, status);
-    else
-      add_info(label, "\033[%sm%d%%\033[0m", color, capacity);
-  }
+  // add_info() points the field at the last line it emitted; point it at
+  // the first instead so the refresh can walk the rows from there.
+  if (current_field == F_BATTERY && battery_row_count > 0)
+    field_line[F_BATTERY] = first_line;
 #endif
 }
 
@@ -5061,7 +5305,7 @@ int main(int argc, char **argv) {
       apply_layout(show_info);
       if (render_height != old_h || anim_width != old_w ||
           layout_stacked != old_stacked || info_clip_cols != old_clip) {
-        K1 = 37.0f * logo_height / 36.0f;
+        K1 = 37.0f * logo_height / 36.0f * size_scale;
         printf("\033[2J");
         fflush(stdout);
       }
