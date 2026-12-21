@@ -1,3 +1,5 @@
+#define _XOPEN_SOURCE 700
+#define _DEFAULT_SOURCE
 #include <dirent.h>
 #include <fcntl.h>
 #include <math.h>
@@ -22,6 +24,8 @@
 #include <limits.h>
 #include <ctype.h>
 #include <errno.h>
+#include <locale.h>
+#include <wchar.h>
 
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -157,16 +161,39 @@ static int printable_utf8_len(const char *p) {
   return len;
 }
 
-// Skip past an ANSI escape sequence (ESC [ ... letter)
-// Returns number of bytes to skip, or 0 if not an escape
+// Skip a terminal escape sequence. Returns bytes consumed, or 0 if not ESC.
 static int skip_ansi(const char *p) {
-  if (p[0] != '\033' || p[1] != '[')
+  if (p[0] != '\033' || !p[1])
     return 0;
-  int i = 2;
-  while (p[i] && ((p[i] >= '0' && p[i] <= '9') || p[i] == ';'))
+  if (p[1] == '[') {
+    int i = 2;
+    while (p[i] && (unsigned char)p[i] >= 0x20 &&
+           (unsigned char)p[i] <= 0x3f)
+      i++;
+    if (p[i] && (unsigned char)p[i] >= 0x40 &&
+        (unsigned char)p[i] <= 0x7e)
+      i++;
+    return i;
+  }
+  if (p[1] == ']' || p[1] == 'P' || p[1] == 'X' || p[1] == '^' ||
+      p[1] == '_') {
+    int i = 2;
+    while (p[i]) {
+      if (p[i] == '\007' && p[1] == ']')
+        return i + 1;
+      if (p[i] == '\033' && p[i + 1] == '\\')
+        return i + 2;
+      i++;
+    }
+    return i;
+  }
+  int i = 1;
+  while (p[i] && (unsigned char)p[i] >= 0x20 &&
+         (unsigned char)p[i] <= 0x2f)
     i++;
-  if (p[i])
-    i++; // skip the final letter
+  if (p[i] && (unsigned char)p[i] >= 0x30 &&
+      (unsigned char)p[i] <= 0x7e)
+    return i + 1;
   return i;
 }
 
@@ -176,7 +203,19 @@ static void sanitize_text(char *text) {
   const char *p = text;
   while (*p) {
     int a = skip_ansi(p);
-    int len = a && p[a - 1] == 'm' ? a : printable_utf8_len(p);
+    if (a) {
+      int sgr = p[1] == '[' && p[a - 1] == 'm';
+      for (int i = 2; sgr && i < a - 1; i++)
+        if (!((p[i] >= '0' && p[i] <= '9') || p[i] == ';' || p[i] == ':'))
+          sgr = 0;
+      if (sgr) {
+        memmove(out, p, a);
+        out += a;
+      }
+      p += a;
+      continue;
+    }
+    int len = printable_utf8_len(p);
     if (!len) {
       p++;
       continue;
@@ -207,21 +246,33 @@ static void strip_inline_hint(char *val) {
   }
 }
 
-// Visible columns of a string, ignoring ANSI escapes (codepoint = 1 column)
+// Visible terminal cells of UTF-8 text, ignoring ANSI escapes.
 static int visible_width(const char *s) {
+  static int locale_ready = 0;
+  if (!locale_ready) {
+    setlocale(LC_CTYPE, "");
+    locale_ready = 1;
+  }
+  mbstate_t state = {0};
   int w = 0;
   while (*s) {
     int a = skip_ansi(s);
     if (a) {
       s += a;
+      memset(&state, 0, sizeof(state));
       continue;
     }
-    int len = utf8_char_len((unsigned char)*s);
-    while (len > 0 && *s) {
+    wchar_t wc;
+    size_t len = mbrtowc(&wc, s, MB_CUR_MAX, &state);
+    if (len == (size_t)-1 || len == (size_t)-2 || len == 0) {
+      memset(&state, 0, sizeof(state));
       s++;
-      len--;
+      w++;
+      continue;
     }
-    w++;
+    int width = wcwidth(wc);
+    w += width < 0 ? 1 : width;
+    s += len;
   }
   return w;
 }
@@ -237,6 +288,7 @@ static char *emit_clipped(char *p, char *end, const char *s, int max_cols) {
     limit = max_cols - 3; // leave room for "..."
 
   int w = 0, had_ansi = 0;
+  mbstate_t state = {0};
   while (*s && p + 8 < end) {
     int a = skip_ansi(s);
     if (a) {
@@ -246,18 +298,24 @@ static char *emit_clipped(char *p, char *end, const char *s, int max_cols) {
       p += a;
       s += a;
       had_ansi = 1;
+      memset(&state, 0, sizeof(state));
       continue;
     }
-    if (limit >= 0 && w >= limit)
-      break;
-    int len = utf8_char_len((unsigned char)*s);
-    int actual = 0;
-    while (actual < len && s[actual])
-      actual++;
+    wchar_t wc;
+    size_t actual = mbrtowc(&wc, s, MB_CUR_MAX, &state);
+    if (actual == (size_t)-1 || actual == (size_t)-2 || actual == 0) {
+      memset(&state, 0, sizeof(state));
+      actual = 1;
+      wc = (unsigned char)*s;
+    }
+    int glyph_width = wcwidth(wc);
+    if (glyph_width < 0) glyph_width = 1;
+    if (limit >= 0 && w + glyph_width > limit) break;
+    if ((size_t)(end - p) <= actual + 8) break;
     memcpy(p, s, actual);
     p += actual;
     s += actual;
-    w++;
+    w += glyph_width;
   }
   if (need_clip && max_cols >= 6 && p + 3 < end) {
     memcpy(p, "...", 3);
@@ -945,10 +1003,138 @@ static int PCOLOR[MAX_POINTS];
 static int POINT_COUNT = 0;
 
 // Fastfetch output storage
-#define MAX_FETCH_LINES 32
-#define MAX_LINE_LEN 512
+#define MAX_FETCH_LINES 128
+#define MAX_LINE_LEN 2048
 static char fetch_lines[MAX_FETCH_LINES][MAX_LINE_LEN];
 static int fetch_line_count = 0;
+static struct timespec last_info_refresh;
+
+static int capture_fastfetch(void) {
+  int output[2];
+  if (pipe(output) < 0) {
+    fprintf(stderr, "fetch: couldn't start fastfetch\n");
+    clock_gettime(CLOCK_MONOTONIC, &last_info_refresh);
+    return 0;
+  }
+  char (*next_lines)[MAX_LINE_LEN] =
+      calloc(MAX_FETCH_LINES, sizeof(*next_lines));
+  if (!next_lines) {
+    close(output[0]);
+    close(output[1]);
+    clock_gettime(CLOCK_MONOTONIC, &last_info_refresh);
+    fprintf(stderr, "fetch: couldn't store fastfetch output\n");
+    return 0;
+  }
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(output[0]);
+    close(output[1]);
+    free(next_lines);
+    fprintf(stderr, "fetch: couldn't start fastfetch\n");
+    clock_gettime(CLOCK_MONOTONIC, &last_info_refresh);
+    return 0;
+  }
+  if (pid == 0) {
+    close(output[0]);
+    if (dup2(output[1], STDOUT_FILENO) < 0)
+      _exit(127);
+    if (output[1] != STDOUT_FILENO)
+      close(output[1]);
+    int null_fd = open("/dev/null", O_WRONLY);
+    if (null_fd < 0 || dup2(null_fd, STDERR_FILENO) < 0)
+      _exit(127);
+    if (null_fd != STDERR_FILENO)
+      close(null_fd);
+    char *const args[] = {"fastfetch", "--logo", "none", "--pipe", "false",
+                          NULL};
+    execvp(args[0], args);
+    _exit(127);
+  }
+  close(output[1]);
+  FILE *fp = fdopen(output[0], "r");
+  if (!fp) {
+    close(output[0]);
+    kill(pid, SIGTERM);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    free(next_lines);
+    fprintf(stderr, "fetch: couldn't read fastfetch output\n");
+    clock_gettime(CLOCK_MONOTONIC, &last_info_refresh);
+    return 0;
+  }
+  char line[MAX_LINE_LEN];
+  int count = 0;
+  int too_large = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    size_t n = strlen(line);
+    int complete = n > 0 && line[n - 1] == '\n';
+    if (!complete) {
+      int c = fgetc(fp);
+      if (c == '\n') {
+        complete = 1;
+      } else if (c != EOF) {
+        while ((c = fgetc(fp)) != EOF && c != '\n') {}
+        too_large = 1;
+        continue;
+      }
+    }
+    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+    if (count >= MAX_FETCH_LINES) {
+      too_large = 1;
+      continue;
+    }
+    sanitize_text(line);
+    memcpy(next_lines[count], line, strlen(line) + 1);
+    count++;
+  }
+  int read_error = ferror(fp);
+  fclose(fp);
+  int status;
+  pid_t waited;
+  do {
+    waited = waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (read_error || too_large || waited < 0 || !WIFEXITED(status) ||
+      WEXITSTATUS(status) != 0) {
+    free(next_lines);
+    clock_gettime(CLOCK_MONOTONIC, &last_info_refresh);
+    if (too_large)
+      fprintf(stderr, "fetch: fastfetch output exceeds limits\n");
+    else
+      fprintf(stderr, "fetch: fastfetch exited unsuccessfully\n");
+    return 0;
+  }
+  for (int i = 0; i < count; i++)
+    memcpy(fetch_lines[i], next_lines[i], strlen(next_lines[i]) + 1);
+  fetch_line_count = count;
+  free(next_lines);
+  clock_gettime(CLOCK_MONOTONIC, &last_info_refresh);
+  return 1;
+}
+
+static int parse_rgb_override(const char *option, const char *value,
+                              char *out, size_t size) {
+  if (!value || strlen(value) != 7 || value[0] != '#' || size < 32) {
+    fprintf(stderr, "fetch: %s expects #RRGGBB\n", option);
+    return 0;
+  }
+  unsigned rgb[3];
+  for (int i = 0; i < 3; i++) {
+    rgb[i] = 0;
+    for (int j = 0; j < 2; j++) {
+      unsigned char c = (unsigned char)value[1 + i * 2 + j];
+      int digit = c >= '0' && c <= '9' ? c - '0' :
+                  c >= 'a' && c <= 'f' ? c - 'a' + 10 :
+                  c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+      if (digit < 0) {
+        fprintf(stderr, "fetch: %s expects #RRGGBB\n", option);
+        return 0;
+      }
+      rgb[i] = rgb[i] * 16 + (unsigned)digit;
+    }
+  }
+  snprintf(out, size, "\033[38;2;%u;%u;%um", rgb[0], rgb[1], rgb[2]);
+  return 1;
+}
 
 // --- Config ---
 enum {
@@ -1390,12 +1576,10 @@ static void add_info(const char *label, const char *fmt, ...) {
   add_line(line);
 }
 
-// Wrap the info lines (skipping the "user@host" title + separator) in a
-// box, fastfetch Caelestia style. Must run once, after all initial
-// gather_*() calls, and shifts field_line[] so later live-refresh writes
-// (see add_info above) land on the right row.
-static void box_wrap_lines(void) {
-  int start = config_show_title ? 2 : 0;
+// Wrap the info lines in a box, skipping the title and separator when present.
+// This shifts field_line[] so later live-refresh writes land on the right row.
+static void box_wrap_lines_for_panel(int has_title) {
+  int start = has_title ? 2 : 0;
   if (start >= fetch_line_count)
     return;
 
@@ -1453,6 +1637,10 @@ static void box_wrap_lines(void) {
       else
         field_line[i] = -1;
     }
+}
+
+static void box_wrap_lines(void) {
+  box_wrap_lines_for_panel(config_show_title);
 }
 
 // Runs `<bin> --version` and extracts the first version-looking token
@@ -4437,6 +4625,7 @@ static void get_alignment_padding(int* vertical, int* horizontal) {
 }
 
 int main(int argc, char **argv) {
+  setlocale(LC_CTYPE, "");
   char distro[64] = "";
   const char *logo_name = NULL;
   int rotate_x = 1, rotate_y = 1, rotate_z = 0;
@@ -4449,6 +4638,9 @@ int main(int argc, char **argv) {
   const char *shading = NULL;
   const char *shading_mode = NULL;
   int box_flag = 0;
+  int fastfetch_backend = 0;
+  double refresh_interval = 0.0;
+  char cli_logo_outer[32] = "", cli_logo_inner[32] = "";
   int speed_set = 0, height_set = 0, size_set = 0, depth_set = 0;
   int rotation_set = 0;
 
@@ -4476,6 +4668,10 @@ int main(int argc, char **argv) {
           "  --depth <float>           Scale the 3D depth (default 1.0)\n"
           "  --height <n>              Override render height in rows\n"
           "  --no-info                 Just the logo, no system info\n"
+          "  --fastfetch               Use live Fastfetch output as the info panel\n"
+          "  --refresh-interval <sec>  Refresh Fastfetch panel periodically\n"
+          "  --logo-inner <#RRGGBB>    Truecolor inner logo face override\n"
+          "  --logo-outer <#RRGGBB>    Truecolor outer logo face override\n"
           "  --no-color                Disable logo coloring\n"
           "  --frames <n>              Stop after n frames (0 = unlimited, default)\n"
           "  --duration <seconds>      Stop after 0.001 to 86400 seconds of rendering\n"
@@ -4570,6 +4766,17 @@ int main(int argc, char **argv) {
       speed_set = 1;
     } else if (strcmp(argv[i], "--no-info") == 0) {
       show_info = 0;
+    } else if (strcmp(argv[i], "--fastfetch") == 0) {
+      fastfetch_backend = 1;
+    } else if (strcmp(argv[i], "--refresh-interval") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "fetch: option '%s' requires an argument\n", argv[i]); return 1; }
+      float seconds;
+      if (!parse_number(argv[i], argv[++i], 1.0f, 86400.0f, &seconds)) return 1;
+      refresh_interval = seconds;
+    } else if (strcmp(argv[i], "--logo-inner") == 0 || strcmp(argv[i], "--logo-outer") == 0) {
+      if (i + 1 >= argc) { fprintf(stderr, "fetch: option '%s' requires an argument\n", argv[i]); return 1; }
+      const char *option = argv[i++];
+      if (!parse_rgb_override(option, argv[i], strcmp(option, "--logo-inner") == 0 ? cli_logo_inner : cli_logo_outer, 32)) return 1;
     } else if (strcmp(argv[i], "--no-color") == 0) {
       use_color = 0;
     } else if (strcmp(argv[i], "--benchmark") == 0) {
@@ -4637,6 +4844,11 @@ int main(int argc, char **argv) {
       fprintf(stderr, "unknown option: %s\nTry 'fetch --help'\n", argv[i]);
       return 1;
     }
+  }
+
+  if (refresh_interval > 0.0 && !fastfetch_backend) {
+    fprintf(stderr, "fetch: --refresh-interval requires --fastfetch\n");
+    return 1;
   }
 
   if (benchmark) {
@@ -4733,6 +4945,11 @@ int main(int argc, char **argv) {
     color_outer = config_logo_outer;
   if (config_logo_inner[0])
     color_inner = config_logo_inner;
+  if (cli_logo_outer[0]) color_outer = cli_logo_outer;
+  if (cli_logo_inner[0]) color_inner = cli_logo_inner;
+  if (config_logo_outer[0] || config_logo_inner[0] ||
+      cli_logo_outer[0] || cli_logo_inner[0])
+    logo_has_ansi = 0; // Explicit face colors take precedence over source-logo SGR.
 
   typedef void (*gather_fn)(void);
   gather_fn fns[F_COUNT] = {
@@ -4765,7 +4982,9 @@ int main(int argc, char **argv) {
   for (int i = 0; i < F_COUNT; i++)
     field_line[i] = -1;
 
-  if (show_info) {
+  if (show_info && fastfetch_backend) {
+    if (!capture_fastfetch()) return 1;
+  } else if (show_info) {
     if (config_show_title)
       gather_title();
     for (int i = 0; i < field_count; i++) {
@@ -4789,7 +5008,7 @@ int main(int argc, char **argv) {
     current_field = -1;
   }
   if (config_box)
-    box_wrap_lines();
+    box_wrap_lines_for_panel(fastfetch_backend || config_show_title);
   apply_layout(show_info);
 
   build_points();
@@ -4993,7 +5212,19 @@ int main(int argc, char **argv) {
     // Only uptime/memory/swap/battery — they're pure /proc and /sys
     // reads, no popen, so they don't hitch the animation. Disk/ip use
     // popen and stay static (user can restart to refresh those).
-    if (show_info && frame > 0 && frame % 20 == 0) {
+    if (show_info && fastfetch_backend && refresh_interval > 0.0) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      double elapsed = now.tv_sec - last_info_refresh.tv_sec +
+                       (now.tv_nsec - last_info_refresh.tv_nsec) / 1e9;
+      if (elapsed >= refresh_interval && capture_fastfetch()) {
+        if (config_box)
+          box_wrap_lines_for_panel(1);
+        apply_layout(show_info);
+        printf("\033[2J");
+      }
+    }
+    if (show_info && !fastfetch_backend && frame > 0 && frame % 20 == 0) {
       is_refresh_pass = 1;
       if (field_line[F_UPTIME] >= 0) {
         current_field = F_UPTIME;

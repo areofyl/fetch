@@ -304,6 +304,10 @@ colors
 | `--height <n>` | Override render height in rows |
 | `--box` | Draw a border box around the info block |
 | `--no-info` | Just the logo, no system info |
+| `--fastfetch` | Use Fastfetch output as the information panel |
+| `--refresh-interval <seconds>` | Re-run Fastfetch at this interval (1–86400; requires `--fastfetch`) |
+| `--logo-inner <#RRGGBB>` | Truecolor override for the logo's front and back faces |
+| `--logo-outer <#RRGGBB>` | Truecolor override for the logo's extruded sides |
 | `--no-color` | Disable coloring |
 | `--frames <n>` | Stop after n frames |
 | `--duration <seconds>` | Stop after the allotted rendering time (0.001–86400 seconds) |
@@ -314,6 +318,16 @@ colors
 | `-V`, `--version` | Show version |
 
 CLI flags override config file settings.
+
+`--fastfetch` captures `fastfetch --logo none --pipe false` once before the
+animation starts and keeps its ANSI colors, Unicode symbols, spacing, and blank
+lines in the panel. It reads the normal Fastfetch configuration without
+changing it. Set `--refresh-interval` to refresh dynamic values; without it,
+the captured panel is reused for the whole animation. Refresh runs Fastfetch
+synchronously, so the animation can pause briefly while that command completes.
+
+Use `--logo-inner '#RRGGBB'` and `--logo-outer '#RRGGBB'` to override the logo
+faces with 24-bit color. `--no-color` disables those colors.
 
 Use `./fetch --duration 5` to animate for approximately five seconds. Timing
 starts after startup and system-info collection. If both `--frames` and
