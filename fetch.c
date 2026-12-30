@@ -586,8 +586,9 @@ static float char_weight_utf8(const char *ch) {
   // Braille (U+2800-28FF): E2 A0-A3 xx
   if ((unsigned char)ch[0] == 0xe2 && (unsigned char)ch[1] >= 0xa0 &&
       (unsigned char)ch[1] <= 0xa3) {
-    // Weight by number of dots (popcount of last byte)
-    unsigned char b = (unsigned char)ch[2];
+    // Decode the eight-dot pattern; UTF-8 continuation bits aren't dots.
+    unsigned char b = (((unsigned char)ch[1] & 0x03) << 6) |
+                      ((unsigned char)ch[2] & 0x3f);
     int dots = 0;
     while (b) {
       dots += b & 1;
