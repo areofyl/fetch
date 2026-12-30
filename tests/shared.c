@@ -518,7 +518,21 @@ static void test_gpu_refresh(void) {
 }
 #endif
 
+static void test_braille_density(void) {
+  // All 256 patterns, including blank, full, and dots 7/8 whose bits
+  // live in the second UTF-8 byte.
+  for (unsigned pattern = 0; pattern < 256; pattern++) {
+    char glyph[] = {(char)0xe2, (char)(0xa0 | (pattern >> 6)),
+                    (char)(0x80 | (pattern & 0x3f)), '\0'};
+    int dots = 0;
+    for (unsigned bit = 0; bit < 8; bit++)
+      dots += (pattern >> bit) & 1;
+    CHECK(char_weight_utf8(glyph) == dots / 8.0f);
+  }
+}
+
 int main(void) {
+  test_braille_density();
   test_info_bounds();
   test_box_without_title();
 #if !(defined(__APPLE__) && !defined(LEGACY_IOKIT))
