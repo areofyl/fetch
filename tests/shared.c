@@ -531,7 +531,31 @@ static void test_braille_density(void) {
   }
 }
 
+static void test_wide_shading(void) {
+  parse_shading(".ア█界");
+  CHECK(shading_count == 4);
+  CHECK(shading_widths[0] == 1 && shading_widths[1] == 2);
+  CHECK(shading_widths[2] == 1 && shading_widths[3] == 2);
+  parse_shading("\xcc\x81\xe2\x80\x8d"); // combining accent and ZWJ
+  CHECK(shading_count == 1 && strcmp(shading_chars[0], ".") == 0);
+
+  parse_shading("ア");
+  sub_cols = sub_rows = 1;
+  anim_width = 5;
+  render_height = 1;
+  clear_buf();
+  for (int col = 0; col < anim_width; col++) {
+    zbuf[0][col] = 1;
+    lumbuf[0][col] = 1;
+  }
+  int color, width;
+  CHECK(cell_glyph(0, 3, 0, &color, &width) != NULL && width == 2);
+  CHECK(cell_glyph(0, 4, 0, &color, &width) == NULL && width == 1);
+  anim_width = ANIM_WIDTH;
+}
+
 int main(void) {
+  setlocale(LC_CTYPE, "");
   test_braille_density();
   test_info_bounds();
   test_box_without_title();
@@ -550,6 +574,7 @@ int main(void) {
   test_pci_ids_lookup();
   test_gpu_refresh();
 #endif
+  test_wide_shading();
   printf("Shared unit tests: %s\n", failures ? "FAILED" : "passed");
   return failures ? 1 : 0;
 }
