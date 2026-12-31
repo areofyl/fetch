@@ -51,3 +51,16 @@ shading=.,-~:;=!*#$@
 ```
 
 Setting `shading=` implies ASCII mode. `--shading-chars` on the CLI does the same.
+
+Custom ramps can mix single- and double-width characters in a UTF-8 locale:
+
+```
+fetch --shading-chars '.アカサタナ'
+```
+
+Double-width characters take two terminal columns, so the logo keeps its width
+and the info panel stays aligned. A character that would cross the right edge
+is replaced with a space. Wide characters reduce horizontal shading detail.
+Widths follow the system's `wcwidth` rules; ambiguous-width characters depend
+on your terminal settings. Combining marks and nonprinting characters are
+ignored. Multi-codepoint emoji sequences aren't supported.
