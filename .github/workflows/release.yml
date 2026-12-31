@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+            cc: gcc
+            make_args: ""
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+            cc: gcc
+            make_args: ""
+          - target: linux-armv7
+            os: ubuntu-latest
+            cc: arm-linux-gnueabihf-gcc
+            make_args: "UNAME_M=armv7l"
+          - target: macos-x86_64
+            os: macos-15-intel
+            cc: clang
+            make_args: ""
+          - target: macos-arm64
+            os: macos-15
+            cc: clang
+            make_args: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install cross compiler
+        if: matrix.target == 'linux-armv7'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf
+
+      - name: Build
+        run: make CC=${{ matrix.cc }} ${{ matrix.make_args }}
+
+      - name: Stage binary
+        run: |
+          mkdir -p dist
+          cp fetch "dist/3dfetch-${{ matrix.target }}"
+          chmod +x "dist/3dfetch-${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 3dfetch-${{ matrix.target }}
+          path: dist/3dfetch-${{ matrix.target }}
+          if-no-files-found: error
+
+  release:
+    name: release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum 3dfetch-* > SHA256SUMS
+
+      - name: Package archives
+        run: |
+          cd dist
+          for bin in 3dfetch-*; do
+            tar czf "$bin.tar.gz" "$bin" SHA256SUMS
+          done
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.event.inputs.tag || github.ref_name }}
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          body: |
+            ## 3dfetch ${{ github.event.inputs.tag || github.ref_name }}
+
+            An animated 3D fetch tool that spins your distro logo, with the
+            info labels in the logo's own color. Works on Linux and macOS.
+
+            ### Install (Linux & macOS)
+
+            ```sh
+            curl -fsSL https://raw.githubusercontent.com/areofyl/fetch/main/install.sh | sh
+            ```
+
+            That detects your OS/architecture, verifies the SHA256 checksum, and
+            installs to `~/.local/bin` (or `/usr/local/bin` when run as root).
+
+            To install by hand, download an asset below and put it on your
+            `PATH`. Checksums are in `SHA256SUMS`.
+
+            ### Assets
+
+            | Platform | Asset |
+            | --- | --- |
+            | Linux x86_64 | `3dfetch-linux-x86_64` |
+            | Linux aarch64 | `3dfetch-linux-aarch64` |
+            | Linux armv7 (armhf) | `3dfetch-linux-armv7` |
+            | macOS Intel | `3dfetch-macos-x86_64` |
+            | macOS Apple Silicon | `3dfetch-macos-arm64` |
+
+            Or build it yourself:
+
+            ```sh
+            git clone https://github.com/areofyl/fetch
+            cd fetch && make && sudo make install
+            ```
+          files: dist/*

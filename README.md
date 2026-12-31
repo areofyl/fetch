@@ -36,11 +36,23 @@ fetch --duration 5
 
 ## Install
 
+One-line install (Linux and macOS):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/areofyl/fetch/main/install.sh | sh
+```
+
+This installs the `3dfetch` command (and a `fetch` alias if it won't clobber an existing one).
+
+Or from source:
+
 ```
 sudo make install
 ```
 
-`PREFIX=~/.local make install` if you don't want it system-wide.
+`make install` installs both `fetch` and `3dfetch`. `PREFIX=~/.local make install` if you don't want it system-wide.
+
+There's also a secret `--nggyu` mode if you want a surprise.
 
 <details>
 <summary><h2>Package managers</h2></summary>

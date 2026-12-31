@@ -30,6 +30,9 @@
 #include <locale.h>
 #include <wchar.h>
 
+// The --nggyu picture. Included up here so the layout can use its dimensions.
+#include "rickroll.h"
+
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #include <sys/mount.h>
@@ -4396,17 +4399,30 @@ static const char *cell_glyph(int row, int col, int smax, int *color_out,
 
 // Sizing + layout, shared by startup and SIGWINCH so a resize reproduces
 // the startup look instead of inheriting whatever the terminal height is.
+// Name the binary was invoked as, so "3dfetch --help" says "3dfetch".
+static const char *prog_name = "fetch";
+
+static void set_prog_name(const char *argv0) {
+  if (!argv0 || !*argv0)
+    return;
+  const char *base = strrchr(argv0, '/');
+  prog_name = base ? base + 1 : argv0;
+  if (!*prog_name)
+    prog_name = "fetch";
+}
+
 // Wide terminals get the full 60-col canvas beside the info; medium ones
 // shrink the canvas to keep the info intact; phone-width ones stack the
 // info below the logo. Info lines clip instead of wrapping.
-static void apply_layout(int show_info) {
+static void apply_layout(int show_info, int rickroll) {
   int rows = term_rows; 
   int cols = term_cols;
   if (rows > 1)
     rows--; // leave 1 row margin to prevent scroll-jitter
 
-  // Ideal height: config/flag override > auto-fit to info lines > default
-  int ideal = (int)(36 * size_scale);
+  // Ideal height: config/flag override > auto-fit to info lines > default.
+  // The rickroll wants the picture plus the line under it.
+  int ideal = rickroll ? RICK_FRAME_ROWS + 1 : (int)(36 * size_scale);
   if (config_height > 0) {
     ideal = config_height;
   } else if (show_info && fetch_line_count > 0) {
@@ -4420,7 +4436,7 @@ static void apply_layout(int show_info) {
     ideal = MAX_HEIGHT;
 
   render_height = ideal;
-  anim_width = ANIM_WIDTH;
+  anim_width = rickroll ? RICK_FRAME_COLS : ANIM_WIDTH;
   layout_stacked = 0;
   info_clip_cols = -1;
   stacked_info_rows = 0;
@@ -4440,14 +4456,18 @@ static void apply_layout(int show_info) {
         info_cols = w;
     }
 
-  if (show_info && cols < ANIM_WIDTH + GAP + info_cols) {
+  int target_w = rickroll ? RICK_FRAME_COLS : ANIM_WIDTH;
+  if (show_info && cols < target_w + GAP + info_cols) {
     // Full canvas + info doesn't fit: give the info what it needs and
     // shrink the canvas, unless that leaves the canvas unreadable —
     // then stack the info below a full-width logo instead.
     anim_width = cols - GAP - info_cols;
-    if (anim_width < 20) {
+    // The picture can give up a few columns of background to keep the info
+    // next to it, but not enough that Rick gets cut. Past that, stack.
+    int min_w = rickroll ? RICK_FRAME_COLS * 4 / 5 : 20;
+    if (anim_width < min_w) {
       layout_stacked = 1;
-      anim_width = cols < ANIM_WIDTH ? cols : ANIM_WIDTH;
+      anim_width = cols < target_w ? cols : target_w;
     }
   } else if (anim_width > cols) {
     anim_width = cols;
@@ -4459,12 +4479,23 @@ static void apply_layout(int show_info) {
   int wcap = anim_width * 3 / 5;
 
   if (layout_stacked) {
-    if (render_height > wcap)
+    if (rickroll) {
+      // The picture takes about three quarters of the screen and the info
+      // gets the rest, so a stacked layout still shows most of the fields
+      // without cutting Rick's face off.
+      int want = rows > 0 ? rows * 3 / 4 : RICK_FRAME_ROWS + 1;
+      if (want < 20)
+        want = rows > 0 ? rows : RICK_FRAME_ROWS + 1;
+      if (want > RICK_FRAME_ROWS + 1)
+        want = RICK_FRAME_ROWS + 1;
+      render_height = want;
+    } else if (render_height > wcap) {
       render_height = wcap;
+    }
     stacked_info_rows = fetch_line_count;
     if (rows > 0) {
       int budget = rows - fetch_line_count - 1; // 1 spacer row
-      if (budget < render_height)
+      if (budget < render_height && !rickroll)
         render_height = budget;
       if (render_height < 6)
         render_height = 0; // too small to read: show info only
@@ -4482,6 +4513,96 @@ static void apply_layout(int show_info) {
     logo_height = render_height > wcap ? wcap : render_height;
     if (!show_info)
       render_height = logo_height; // no info: no point in blank rows
+  }
+}
+
+// --- The rickroll ---
+// --nggyu swaps the spinning logo for Rick.
+
+#define RICK_C_NOTE 5
+#define RICK_C_LYRIC 6
+#define RICK_NOTE_A '\x01'
+#define RICK_NOTE_B '\x02'
+
+static char rick_cell[MAX_HEIGHT][RICK_FRAME_COLS];
+static int rick_color[MAX_HEIGHT][RICK_FRAME_COLS];
+
+static const char *note_color = "\033[1;33m";
+static const char *lyric_color = "\033[1;97m";
+
+static const char *rick_shades[5] = {
+    "\033[38;2;44;62;92m",
+    "\033[38;2;222;235;250m",
+    "\033[38;2;170;196;228m",
+    "\033[38;2;116;144;186m",
+    "\033[38;2;76;100;140m",
+};
+
+static int rick_shade(char c) {
+  switch (c) {
+    case '.': case ',': case ':': case ';': case '\'': return 0;
+    case 'l': case 'c': return 1;
+    case 'o': case 'O': case '0': case 'x': return 2;
+    case 'd': case 'X': case 'k': case 'K': return 3;
+    default: return 4;
+  }
+}
+
+static void build_rickroll(long long tick) {
+  for (int i = 0; i < render_height; i++) {
+    memset(rick_cell[i], 0, anim_width);
+    memset(rick_color[i], 0, anim_width * sizeof(int));
+  }
+
+  // One frame every 120ms, independent of --speed.
+  int f = (int)((tick / 120000) % RICK_FRAME_COUNT);
+  const char *const *art = rick_frames[f];
+  int art_x = (anim_width - RICK_FRAME_COLS) / 2;
+  int block_h = RICK_FRAME_ROWS + 1;
+  int art_y = 0;
+  if (render_height > block_h)
+    art_y = (render_height - block_h) / 2;
+  int lyric_row = art_y + RICK_FRAME_ROWS;
+  if (lyric_row >= render_height)
+    lyric_row = render_height - 1;
+
+  for (int r = 0; r < RICK_FRAME_ROWS; r++) {
+    int y = art_y + r;
+    if (y < 0 || y >= lyric_row || y >= MAX_HEIGHT)
+      continue;
+    const char *line = art[r];
+    for (int c = 0; c < RICK_FRAME_COLS && line[c]; c++) {
+      int x = art_x + c;
+      if (x < 0 || x >= anim_width)
+        continue;
+      if (line[c] == ' ')
+        continue;
+      rick_cell[y][x] = line[c];
+      rick_color[y][x] = rick_shade(line[c]);
+    }
+  }
+
+  static const int note_x[4] = {84, 86, 88, 85};
+  for (int n = 0; n < 4; n++) {
+    int x = art_x + note_x[n] + ((f / 2 + n) % 3);
+    int y = art_y + 1 + n + ((f / 3) % 2);
+    if (y < 0)
+      y = n;
+    if (x < 0 || x >= anim_width || y >= lyric_row || y >= MAX_HEIGHT)
+      continue;
+    rick_cell[y][x] = (n % 2) ? RICK_NOTE_B : RICK_NOTE_A;
+    rick_color[y][x] = RICK_C_NOTE;
+  }
+
+  const char *text = "got rickrolled lmao";
+  int len = (int)strlen(text);
+  int tx = (anim_width - len) / 2;
+  for (int c = 0; c < len; c++) {
+    int x = tx + c;
+    if (x < 0 || x >= anim_width)
+      continue;
+    rick_cell[lyric_row][x] = text[c];
+    rick_color[lyric_row][x] = RICK_C_LYRIC;
   }
 }
 
@@ -4784,7 +4905,7 @@ static void get_alignment_padding(int* vertical, int* horizontal) {
 
 // Run after apply_layout() at startup and on resize so scale, center and
 // frame height all describe the same projection.
-static void update_projection(int show_info, float camera_distance,
+static void update_projection(int show_info, int rickroll, float camera_distance,
                               float *scale, float *center) {
   *scale = 37.0f * logo_height / 36.0f * size_scale;
   float face_up = 0, face_dn = 0;
@@ -4796,7 +4917,7 @@ static void update_projection(int show_info, float camera_distance,
     if (-ys > face_dn) face_dn = -ys;
   }
   *center = face_up + 1.0f;
-  if (config_height == 0) {
+  if (config_height == 0 && !rickroll) {
     int logo_bottom = (int)(*center + face_dn) + 2;
     int info_bottom = show_info ? fetch_line_count + 2 : 0;
     int needed = logo_bottom > info_bottom ? logo_bottom : info_bottom;
@@ -4806,6 +4927,7 @@ static void update_projection(int show_info, float camera_distance,
 }
 
 int main(int argc, char **argv) {
+  set_prog_name(argc > 0 ? argv[0] : NULL);
   setlocale(LC_CTYPE, "");
   char distro[64] = "";
   const char *logo_name = NULL;
@@ -4815,6 +4937,7 @@ int main(int argc, char **argv) {
   int use_color = 1;
   int max_frames = 0;
   int benchmark = 0, frames_set = 0;
+  int rickroll_mode = 0;
   float duration = 0.0f;
   const char *shading = NULL;
   const char *shading_mode = NULL;
@@ -4824,8 +4947,8 @@ int main(int argc, char **argv) {
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+      printf("Usage: %s [options]\n\n", prog_name);
       printf(
-          "Usage: fetch [options]\n\n"
           "Options:\n"
           "  -l, --logo <name>         Use a logo from fastfetch by name\n"
           "                            Any logo fastfetch supports works, "
@@ -4859,6 +4982,7 @@ int main(int argc, char **argv) {
           "blocks (2x2)\n"
           "  --shading-chars <str>     Custom shading ramp, supports UTF-8\n"
           "  --box                     Draw a border box around the info block\n"
+          "  --nggyu                   A surprise. Try it.\n"
           "  -V, --version             Show version\n"
           "  -h, --help                Show this help\n\n"
           "Press any key or Ctrl-C to exit. Drag the logo to rotate it.\n"
@@ -4905,9 +5029,11 @@ int main(int argc, char **argv) {
           "  first line to set the color scheme.\n");
       return 0;
     } else if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
-      printf("fetch %s \"%s\" (%s, %s)\n", FETCH_VERSION, FETCH_CODENAME,
+      printf("%s %s \"%s\" (%s, %s)\n", prog_name, FETCH_VERSION, FETCH_CODENAME,
              FETCH_ARCH, FETCH_OS);
       return 0;
+    } else if (strcmp(argv[i], "--nggyu") == 0) {
+      rickroll_mode = 1;
     } else if (strcmp(argv[i], "--logo") == 0 || strcmp(argv[i], "-l") == 0) {
       if (i + 1 >= argc) {
         fprintf(stderr, "fetch: option '%s' requires an argument\n", argv[i]);
@@ -5160,7 +5286,7 @@ int main(int argc, char **argv) {
   }
   if (config_box)
     box_wrap_lines();
-  apply_layout(show_info);
+  apply_layout(show_info, rickroll_mode);
 
   build_points();
 
@@ -5169,7 +5295,9 @@ int main(int argc, char **argv) {
   float C = 0.0f;
   float K1, fixed_y_center;
   const float K2 = 5.5f;
-  update_projection(show_info, K2, &K1, &fixed_y_center);
+  update_projection(show_info, rickroll_mode, K2, &K1, &fixed_y_center);
+  if (rickroll_mode)
+    build_rickroll(0);
 
   // Pre-compute Blinn-Phong half-vector (view direction is constant (0,0,-1))
   const float hx0 = (light_x + 0.0f), hy0 = (light_y + 0.0f), hz0 = (light_z - 1.0f);
@@ -5324,12 +5452,16 @@ int main(int argc, char **argv) {
       if (should_break) break;
     }
     if (should_break) break;
+    if (rickroll_mode)
+      build_rickroll((long long)frame * 50000LL);
     // Handle terminal resize: recompute the same layout as startup
     if (term_resized) {
       term_resized = 0;
       get_term_size(&term_rows, &term_cols);
-      apply_layout(show_info);
-      update_projection(show_info, K2, &K1, &fixed_y_center);
+      apply_layout(show_info, rickroll_mode);
+      update_projection(show_info, rickroll_mode, K2, &K1, &fixed_y_center);
+      if (rickroll_mode)
+        build_rickroll((long long)frame * 50000LL);
       printf("\033[2J");
       fflush(stdout);
     }
@@ -5487,6 +5619,20 @@ int main(int argc, char **argv) {
 
       if (!use_color) {
         for (int j = 0; j < aw && p + 8 < end; j++) {
+          if (rickroll_mode) {
+            char ch = (i < MAX_HEIGHT && j < anim_width) ? rick_cell[i][j] : 0;
+            if (ch == 0) {
+              *p++ = ' ';
+              continue;
+            }
+            if (ch == RICK_NOTE_A || ch == RICK_NOTE_B) {
+              memcpy(p, ch == RICK_NOTE_A ? "\xE2\x99\xAA" : "\xE2\x99\xAB", 3);
+              p += 3;
+            } else {
+              *p++ = ch;
+            }
+            continue;
+          }
           int c = 0, width;
           const char *sc = cell_glyph(i, j, smax, &c, &width);
           j += width - 1;
@@ -5497,7 +5643,37 @@ int main(int argc, char **argv) {
         }
       } else {
         int prev_color = -1;
-        for (int j = 0; j < aw && p + 16 < end; j++) {
+        int prev_kind = -1;
+        for (int j = 0; j < aw && p + 24 < end; j++) {
+          if (rickroll_mode) {
+            char ch = (i < MAX_HEIGHT && j < anim_width) ? rick_cell[i][j] : 0;
+            if (ch == 0) {
+              if (prev_kind != -1) {
+                memcpy(p, reset_seq, 4);
+                p += 4;
+                prev_kind = -1;
+              }
+              *p++ = ' ';
+              continue;
+            }
+            int kind = (i < MAX_HEIGHT && j < anim_width) ? rick_color[i][j] : 0;
+            if (kind != prev_kind) {
+              const char *cs = (kind == RICK_C_NOTE) ? note_color
+                             : (kind == RICK_C_LYRIC) ? lyric_color
+                                                      : rick_shades[kind];
+              int clen = (int)strlen(cs);
+              memcpy(p, cs, clen);
+              p += clen;
+              prev_kind = kind;
+            }
+            if (ch == RICK_NOTE_A || ch == RICK_NOTE_B) {
+              memcpy(p, ch == RICK_NOTE_A ? "\xE2\x99\xAA" : "\xE2\x99\xAB", 3);
+              p += 3;
+            } else {
+              *p++ = ch;
+            }
+            continue;
+          }
           int c = 0, width;
           const char *sc = cell_glyph(i, j, smax, &c, &width);
           j += width - 1;
@@ -5529,7 +5705,7 @@ int main(int argc, char **argv) {
             p += k ? k : 1;
           }
         }
-        if (prev_color != -1 && p + 4 < end) {
+        if ((prev_color != -1 || prev_kind != -1) && p + 4 < end) {
           memcpy(p, reset_seq, 4); p += 4;
         }
       }
