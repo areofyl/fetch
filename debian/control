@@ -2,7 +2,7 @@ Source: fetch
 Section: utils
 Priority: optional
 Maintainer: Youssef Tarek <amazingritro66@gmail.com>
-Build-Depends: debhelper-compat (= 13)
+Build-Depends: debhelper-compat (= 13), python3
 Standards-Version: 4.6.2
 Homepage: https://github.com/areofyl/fetch
 Rules-Requires-Root: no
