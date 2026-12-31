@@ -14,12 +14,62 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import unicodedata
 
 
 EXECUTABLE = Path(__file__).resolve().parents[1] / "fetch"
 
 
 class FetchTests(unittest.TestCase):
+    def test_wide_shading_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config_dir = home / ".config" / "fetch"
+            config_dir.mkdir(parents=True)
+            (config_dir / "logo.txt").write_text("@@@@@@@@\n@@@@@@@@\n@@@@@@@@\n")
+            args = ["--no-info", "--frames", "1", "--height", "20"]
+            ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+            def rows(result):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return ansi.sub("", result.stdout.decode()).splitlines()[:20]
+            for color in [[], ["--no-color"]]:
+                baseline = rows(self.run_fetch(args + color + ["--shading-chars", "X"], home))
+                for ramp in ["ア", ".ア█界"]:
+                    output = rows(self.run_fetch(args + color + ["--shading-chars", ramp], home))
+                    self.assertTrue(any(ch in "ア界" for line in output for ch in line))
+                    widths = [sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1
+                                  for ch in line) for line in output]
+                    self.assertEqual(widths, [len(line) for line in baseline])
+
+    def test_wide_shading_resize_and_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config_dir = home / ".config" / "fetch"
+            config_dir.mkdir(parents=True)
+            (config_dir / "logo.txt").write_text("@@@@@@@@\n@@@@@@@@\n@@@@@@@@\n")
+            (config_dir / "config").write_text("show_title=0\ncustom_Test=visible\n")
+            ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+            frames = []
+            for ramp in ["X", ".ア█界"]:
+                out = self.run_in_pty(
+                    ["--frames", "20", "--shading-chars", ramp], home,
+                    rows=40, cols=120, resize_to=(30, 55))
+                rendered = out.decode().split("\x1b[H")[1:]
+                self.assertTrue(rendered)
+                frames.append([ansi.sub("", f).splitlines()
+                               for f in [rendered[0], rendered[-1]]])
+            def columns(s):
+                return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+            for narrow, wide in zip(*frames):
+                for lines in [narrow, wide]:
+                    self.assertTrue(any("Test: visible" in line for line in lines))
+                nline = next(line for line in narrow if "Test: visible" in line)
+                wline = next(line for line in wide if "Test: visible" in line)
+                self.assertEqual(columns(nline.split("Test:")[0]),
+                                 columns(wline.split("Test:")[0]))
+            self.assertTrue(any(c in "ア界" for line in frames[1][1] for c in line))
+            self.assertTrue(all(columns(line) <= 55 for line in frames[1][1]))
+
     def run_fetch(self, args, home=None, env_overrides=None, input_data=None):
         env = os.environ.copy()
         if home:
@@ -452,6 +502,27 @@ class FetchTests(unittest.TestCase):
                     result = self.run_fetch(args, home, input_data=payload)
                     self.assertEqual(result.returncode, 0)
                     self.assertEqual(result.stderr, b"")
+
+    def test_projection_matches_fresh_start_after_resize(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config_dir = home / ".config" / "fetch"
+            config_dir.mkdir(parents=True)
+            (config_dir / "logo.txt").write_text(
+                "\n".join(["@" * 32] * 16) + "\n")
+            (config_dir / "config").write_text("show_title=0\ncustom_Test=visible\n")
+            def final_frame(output):
+                frame = output.split(b"\x1b[H")[-1]
+                return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", frame)
+            for extra in [[], ["--no-info"], ["--height", "24"]]:
+                for start, finish in [((24, 44), (40, 120)),
+                                      ((40, 120), (24, 44))]:
+                    with self.subTest(extra=extra, start=start, finish=finish):
+                        args = ["--speed", "0", "--no-color", "--shading-chars", "X"] + extra
+                        fresh = self.run_in_pty(args + ["--frames", "1"], home, *finish)
+                        resized = self.run_in_pty(args + ["--frames", "20"], home,
+                                                  *start, resize_to=finish)
+                        self.assertEqual(final_frame(resized), final_frame(fresh))
 
     def test_size_kept_after_resize(self):
         with tempfile.TemporaryDirectory(prefix="fetch-test-") as directory:
