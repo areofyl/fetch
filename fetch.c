@@ -1,3 +1,8 @@
+#define _XOPEN_SOURCE 700
+#define _DEFAULT_SOURCE
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #include <dirent.h>
 #include <fcntl.h>
 #include <math.h>
@@ -22,6 +27,8 @@
 #include <limits.h>
 #include <ctype.h>
 #include <errno.h>
+#include <locale.h>
+#include <wchar.h>
 
 #ifdef __APPLE__
 #include <sys/sysctl.h>
@@ -316,6 +323,7 @@ static void build_sextant_glyphs(void) {
 // Parse a UTF-8 string into individual codepoints
 #define MAX_SHADING 64
 static char shading_chars[MAX_SHADING][5];
+static int shading_widths[MAX_SHADING];
 static int shading_count = 0;
 
 static void parse_shading(const char *str) {
@@ -327,6 +335,15 @@ static void parse_shading(const char *str) {
       p++;
       continue;
     }
+    wchar_t wc;
+    mbstate_t state = {0};
+    size_t decoded = mbrtowc(&wc, p, len, &state);
+    int width = decoded == (size_t)len ? wcwidth(wc) : -1;
+    if (width < 1 || width > 2) {
+      p += len;
+      continue;
+    }
+    shading_widths[shading_count] = width;
     memcpy(shading_chars[shading_count], p, len);
     shading_chars[shading_count][len] = '\0';
     shading_count++;
@@ -335,6 +352,7 @@ static void parse_shading(const char *str) {
   if (shading_count == 0) {
     // Fallback
     strcpy(shading_chars[0], ".");
+    shading_widths[0] = 1;
     shading_count = 1;
   }
 }
@@ -4333,7 +4351,9 @@ static void clear_buf(void) {
 // over the whole cell. Picking by ink keeps crisp edges where the surface is
 // lit and stops dim edges from ringing the logo in a bright outline.
 // Returns NULL for an empty cell.
-static const char *cell_glyph(int row, int col, int smax, int *color_out) {
+static const char *cell_glyph(int row, int col, int smax, int *color_out,
+                             int *width_out) {
+  *width_out = 1;
   int x0 = col * sub_cols, y0 = row * sub_rows;
   int total = sub_rows * sub_cols;
   int mask = 0, bit = 0, n = 0;
@@ -4367,6 +4387,10 @@ static const char *cell_glyph(int row, int col, int smax, int *color_out) {
   if (mask != (1 << total) - 1 &&
       fabsf(coverage - ink) <= fabsf((ci + 1.0f) / shading_count - ink))
     return sub_rows == 3 ? sextant_glyphs[mask] : quadrant_glyphs[mask];
+  // A wide glyph owns the following column. Never emit half at the edge.
+  if (col + shading_widths[ci] > anim_width)
+    return NULL;
+  *width_out = shading_widths[ci];
   return shading_chars[ci];
 }
 
@@ -4758,7 +4782,31 @@ static void get_alignment_padding(int* vertical, int* horizontal) {
   }
 }
 
+// Run after apply_layout() at startup and on resize so scale, center and
+// frame height all describe the same projection.
+static void update_projection(int show_info, float camera_distance,
+                              float *scale, float *center) {
+  *scale = 37.0f * logo_height / 36.0f * size_scale;
+  float face_up = 0, face_dn = 0;
+  for (int i = 0; i < POINT_COUNT; i++) {
+    float zc = PZ[i] + camera_distance;
+    if (zc < 0.1f) continue;
+    float ys = *scale * PY[i] / zc;
+    if (ys > face_up) face_up = ys;
+    if (-ys > face_dn) face_dn = -ys;
+  }
+  *center = face_up + 1.0f;
+  if (config_height == 0) {
+    int logo_bottom = (int)(*center + face_dn) + 2;
+    int info_bottom = show_info ? fetch_line_count + 2 : 0;
+    int needed = logo_bottom > info_bottom ? logo_bottom : info_bottom;
+    if (needed < render_height)
+      render_height = needed;
+  }
+}
+
 int main(int argc, char **argv) {
+  setlocale(LC_CTYPE, "");
   char distro[64] = "";
   const char *logo_name = NULL;
   int rotate_x = 1, rotate_y = 1, rotate_z = 0;
@@ -5119,21 +5167,9 @@ int main(int argc, char **argv) {
   float A = 0.0f;
   float B = 0.0f;
   float C = 0.0f;
-  float K1 = 37.0f * logo_height / 36.0f * size_scale;
+  float K1, fixed_y_center;
   const float K2 = 5.5f;
-
-  // Compute the face-on (A=0, B=0) projection extent from the point
-  // cloud. This is deterministic and sets a fixed frame height.
-  float face_up = 0, face_dn = 0;
-  for (int i = 0; i < POINT_COUNT; i++) {
-    float zc = PZ[i] + K2;
-    if (zc < 0.1f) continue;
-    float ys = K1 * PY[i] / zc;
-    if (ys > face_up) face_up = ys;
-    if (-ys > face_dn) face_dn = -ys;
-  }
-  // Place y_center so the logo top lands at row 1 (row 0 is padding)
-  float fixed_y_center = face_up + 1.0f;
+  update_projection(show_info, K2, &K1, &fixed_y_center);
 
   // Pre-compute Blinn-Phong half-vector (view direction is constant (0,0,-1))
   const float hx0 = (light_x + 0.0f), hy0 = (light_y + 0.0f), hz0 = (light_z - 1.0f);
@@ -5148,15 +5184,6 @@ int main(int argc, char **argv) {
   }
 
   int fetch_start = show_info ? 1 : 0;
-  // Tighten render_height to fit the face-on logo + info,
-  // but not when the user explicitly set --height
-  if (config_height == 0) {
-    int logo_bottom = (int)(fixed_y_center + face_dn) + 2;
-    int info_bottom = show_info ? fetch_start + fetch_line_count + 1 : 0;
-    int needed = logo_bottom > info_bottom ? logo_bottom : info_bottom;
-    if (needed < render_height)
-      render_height = needed;
-  }
 
   if (!benchmark && tcgetattr(STDIN_FILENO, &orig_termios) == 0) {
     termios_saved = 1;
@@ -5301,15 +5328,10 @@ int main(int argc, char **argv) {
     if (term_resized) {
       term_resized = 0;
       get_term_size(&term_rows, &term_cols);
-      int old_h = render_height, old_w = anim_width;
-      int old_stacked = layout_stacked, old_clip = info_clip_cols;
       apply_layout(show_info);
-      if (render_height != old_h || anim_width != old_w ||
-          layout_stacked != old_stacked || info_clip_cols != old_clip) {
-        K1 = 37.0f * logo_height / 36.0f * size_scale;
-        printf("\033[2J");
-        fflush(stdout);
-      }
+      update_projection(show_info, K2, &K1, &fixed_y_center);
+      printf("\033[2J");
+      fflush(stdout);
     }
     // Refresh fast dynamic fields every ~1 second (20 frames).
     // Uptime/memory/swap/battery are pure /proc and /sys reads, no popen,
@@ -5465,8 +5487,9 @@ int main(int argc, char **argv) {
 
       if (!use_color) {
         for (int j = 0; j < aw && p + 8 < end; j++) {
-          int c = 0;
-          const char *sc = cell_glyph(i, j, smax, &c);
+          int c = 0, width;
+          const char *sc = cell_glyph(i, j, smax, &c, &width);
+          j += width - 1;
           if (!sc) { *p++ = ' '; continue; }
           int k = 0;
           while (k < 4 && sc[k]) { p[k] = sc[k]; k++; }
@@ -5475,8 +5498,9 @@ int main(int argc, char **argv) {
       } else {
         int prev_color = -1;
         for (int j = 0; j < aw && p + 16 < end; j++) {
-          int c = 0;
-          const char *sc = cell_glyph(i, j, smax, &c);
+          int c = 0, width;
+          const char *sc = cell_glyph(i, j, smax, &c, &width);
+          j += width - 1;
           if (!sc) {
             if (prev_color != -1) {
               memcpy(p, reset_seq, 4); p += 4;
